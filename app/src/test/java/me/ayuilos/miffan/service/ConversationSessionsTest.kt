@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import me.ayuilos.miffan.data.model.Conversation
+import me.rerere.ai.ui.UIMessagePart
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
@@ -41,6 +42,21 @@ class ConversationSessionsTest {
         assertNotNull("new session's generation never reached the jobs flow",
             withTimeoutOrNull(1_000) { seen.first { id in it } })
         collector.cancel()
+        scope.cancel()
+    }
+
+    @Test
+    fun `queues lists only the sessions with messages waiting`() = runBlocking {
+        val sessions = ConversationSessions()
+        val busy = sessions.getOrCreate(Uuid.random(), ::session)
+        sessions.getOrCreate(Uuid.random(), ::session)
+        assertEquals(emptyMap<Uuid, MessageQueueState>(), sessions.queues().first())
+        busy.setJob(Job())
+        val message = QueuedMessage(content = listOf(UIMessagePart.Text("等一下")))
+        busy.enqueueMessage(message)
+        assertEquals(mapOf(busy.id to listOf(message)), sessions.queues().first().mapValues { it.value.messages })
+        busy.removeQueuedMessage(message.id)
+        assertEquals(emptySet<Uuid>(), sessions.queues().first().keys)
         scope.cancel()
     }
 

@@ -9,6 +9,7 @@ import me.rerere.ai.ui.WorkspaceToolTargetSnapshot
 import me.ayuilos.miffan.data.ai.tools.SPACE_HANDOFF_TOOL
 import me.ayuilos.miffan.data.db.entity.WorkspaceEntity
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Test
 
 class ThreadReplyBlocksTest {
@@ -78,5 +79,35 @@ class ThreadReplyBlocksTest {
         val blocks = threadReplyBlocks(listOf(tool("workspace_shell", "run").copy(workspaceTarget = space), handoff,
             UIMessagePart.Text("好了")), recordSteps = true)
         assertEquals(listOf("computer:run,give", "好了"), blocks.shape())
+    }
+
+    @Test
+    fun stepsWithNothingShownBetweenThemStayOneRecord() {
+        val parts = listOf(
+            tool("search_web", "a"), UIMessagePart.Reasoning("…"), tool("search_web", "b"), UIMessagePart.Text(" "),
+            tool("ask_user", "q", ToolApprovalState.Denied("no")), tool("workspace_shell", "c"),
+            UIMessagePart.Text("好了"), tool("search_web", "d"),
+        )
+        val blocks = threadReplyBlocks(parts, recordSteps = true)
+        assertEquals(listOf("steps:a,b,c", "好了", "steps:d"), blocks.shape())
+        assertEquals(listOf(3, 1), blocks.filterIsInstance<ThreadReplyBlock.Steps>().map { it.steps.size })
+    }
+
+    @Test
+    fun aCallIsWordedOnceUntilItChanges() {
+        val cache = ThreadToolCache()
+        val running = UIMessagePart.Tool("a", "search_web", """{"query":"上海天气"}""", emptyList())
+        val first = cache.step(running)
+        assertEquals(true, first?.running)
+        // Rebuilding the reply, or an equal copy of the call, gives the very same step back.
+        assertSame(first, threadSteps(listOf(running), cache).single())
+        assertSame(first, cache.step(running.copy()))
+        assertSame(first, threadReplyBlocks(listOf(running), recordSteps = true, cache)
+            .filterIsInstance<ThreadReplyBlock.Steps>().single().steps.single())
+        val done = running.copy(output = listOf(UIMessagePart.Text("""{"items":[]}""")))
+        assertEquals(false, cache.step(done)?.running)
+        assertEquals(false, cache.published(done))
+        // A call that is no step is remembered as such.
+        assertEquals(null, cache.step(tool("ask_user", "q")))
     }
 }

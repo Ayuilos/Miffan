@@ -3,7 +3,6 @@ package me.ayuilos.miffan.ui.im.thread
 import me.ayuilos.miffan.ui.components.ui.assistantGenerationPhase
 import me.ayuilos.miffan.ui.components.richtext.workspaceImageContext
 import me.ayuilos.miffan.ui.components.richtext.withWorkspaceFiles
-import me.ayuilos.miffan.data.ai.tools.workspaceArtifacts
 import me.ayuilos.miffan.ui.components.message.EditedFilesList
 import android.content.ClipData
 import androidx.compose.foundation.BorderStroke
@@ -44,6 +43,7 @@ import me.ayuilos.miffan.data.thread.TimelineItem
 import me.ayuilos.miffan.data.thread.previewText
 import me.ayuilos.miffan.service.ChatError
 import me.ayuilos.miffan.service.ChatErrorSolution
+import me.ayuilos.miffan.service.GenerationInterruptedException
 import me.ayuilos.miffan.ui.components.richtext.MarkdownBlock
 import me.ayuilos.miffan.ui.components.richtext.ZoomableAsyncImage
 import me.ayuilos.miffan.ui.components.ui.AssistantAvatar
@@ -57,6 +57,7 @@ import me.rerere.hugeicons.stroke.Star
 import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Copy01
+import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.File01
 import me.rerere.hugeicons.stroke.Filter
 import me.rerere.hugeicons.stroke.Refresh01
@@ -129,6 +130,9 @@ internal fun ThreadMessageBubble(
     onComputerScreen: () -> Unit = {},
     assistant: Assistant? = null,
     connection: ThreadConnection = ThreadConnection(),
+    /** For a message waiting behind a turn ([TimelineItem.Message.queued]): send it now, or take it back. */
+    onSendNow: () -> Unit = {},
+    onRemoveQueued: () -> Unit = {},
 ) {
     val menu = rememberPressMenu()
     val clipboard = LocalClipboard.current
@@ -141,19 +145,20 @@ internal fun ThreadMessageBubble(
     val partners = LocalSettings.current.assistants
     val display = LocalSettings.current.displaySetting
     val parts = item.message.parts
-    val liveComputer = computerWorkIsLive(parts, item.streaming)
-    val steps = remember(parts) { if (user) emptyList() else threadSteps(parts) }
+    val toolCache = remember { ThreadToolCache() }
+    val liveComputer = computerWorkIsLive(parts, item.streaming, toolCache)
+    val steps = remember(parts) { if (user) emptyList() else threadSteps(parts, toolCache) }
     val recordSteps = steps.worthRecording()
-    val blocks = remember(parts, recordSteps) { threadReplyBlocks(parts, recordSteps) }
+    val blocks = remember(parts, recordSteps) { threadReplyBlocks(parts, recordSteps, toolCache) }
     val liveStatus = threadLiveStatus(parts, item.streaming, item.segmentId in connection.connected, connection.online)
-    // The record and the live computer card already say what is happening.
-    val status = if (liveComputer || recordSteps && item.streaming) null else liveStatus
+    // The record and the live computer card already say what is happening; a record only while it is the newest block.
+    val status = if (liveComputer || item.streaming && blocks.lastOrNull() is ThreadReplyBlock.Steps) null else liveStatus
     // Files the partner published (screenshots, reports) are part of its answer, not process.
     val imageContext = remember(item.message.id, parts, computer?.workspaceId) {
         item.message.takeIf { !user }?.workspaceImageContext(null, computer?.workspaceId)
     }
     val handed = remember(parts) { if (user) emptyList() else handedFiles(parts) }
-    val published = remember(parts) { !user && parts.any { it is UIMessagePart.Tool && it.workspaceArtifacts().isNotEmpty() } }
+    val published = remember(parts) { !user && parts.any { it is UIMessagePart.Tool && toolCache.published(it) } }
     // Edited files are listed once the reply finishes, so they do not count as content while it streams.
     // Remembered: the calendar check parses tool output, and every visible bubble recomposes while a reply streams.
     val visible = remember(parts, item.streaming, published) {
@@ -251,10 +256,22 @@ internal fun ThreadMessageBubble(
                     }
                 }
                 ImPressMenuItem(HugeIcons.Filter, stringResource(R.string.im_thread_filter)) { menu.close(); onFilter() }
+                if (item.queued != null) ImPressMenuItem(HugeIcons.Delete01, stringResource(R.string.delete), destructive = true) {
+                    menu.close(); onRemoveQueued()
+                }
             }
         }
     }
-    status?.let { ThreadLiveStatusRow(assistant, assistantGenerationPhase(item.message, loading = true), it) }
+    // The partner is busy with something else: say that this message waits, and let the owner cut in.
+    item.queued?.let { queued ->
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(if (queued == TimelineItem.Queued.Held) R.string.chat_queue_paused else R.string.chat_queue_waiting),
+                Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            TextButton(onClick = onSendNow) { Text(stringResource(R.string.chat_queue_send_now)) }
+        }
+    }
+    status?.let { ThreadLiveStatusRow(assistant, assistantGenerationPhase(item.message, loading = true), it, steps) }
 }
 
 @Composable
@@ -269,7 +286,11 @@ internal fun ThreadErrorBubble(error: ChatError, canRetry: Boolean, onRetry: () 
     // The reply still arrives without tools, so this is a notice rather than a failed reply.
     val toolsOff = error.solution == ChatErrorSolution.EnableModelTools
     val problem = imProblemOf(error.error)
-    val text = if (toolsOff) R.string.im_thread_error_tools_off else problem.textOr(R.string.im_thread_error_reply)
+    val text = when {
+        toolsOff -> R.string.im_thread_error_tools_off
+        error.error is GenerationInterruptedException -> R.string.im_thread_error_interrupted
+        else -> problem.textOr(R.string.im_thread_error_reply)
+    }
     val retry = canRetry && !toolsOff
     // Problems only the service's settings can fix lead there.
     val nav = LocalNavController.current

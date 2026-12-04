@@ -20,11 +20,44 @@ class ThreadStepRecordTest {
             tool("mcp__github__create_issue"),
         ))
         assertEquals(listOf(R.string.im_step_write_file, R.string.im_step_command, R.string.im_step_mcp), steps.map { it.label })
-        // Only the file name, never the command or the file content.
+        // Only the file name, never the file content; a command shows as a few words of its own.
         assertEquals(listOf("report.md"), steps[0].args)
+        assertEquals(null, steps[0].detail)
         assertEquals(emptyList<String>(), steps[1].args)
+        assertEquals("rm -rf build", steps[1].detail)
         assertEquals(listOf("github", "create_issue"), steps[2].args)
         assertTrue(steps.all { it.changes })
+    }
+
+    @Test
+    fun saysInAFewWordsWhatAStepIsAbout() {
+        val long = "x".repeat(200)
+        val details = threadSteps(listOf(
+            tool("search_web", """{"query":"上海  明天\n天气"}"""),
+            tool("scrape_web", """{"url":"https://www.example.com:8443/a/b?c=d"}"""),
+            tool("scrape_web", """{"urls":["http://news.example.org/today","https://other.example"]}"""),
+            tool("workspace_fetch_url", """{"url":"example.net","destination_path":"/workspace/a.zip"}"""),
+            tool("workspace_shell", """{"command":"\n  cd app &&   ./gradlew test\necho done"}"""),
+            tool("workspace_shell", """{"command":"$long"}"""),
+            tool("use_skill", """{"name":"pdf"}"""),
+            tool("get_time_info"),
+            tool("search_web", """{"query":"  "}"""),
+        )).map { it.detail }
+        assertEquals(listOf("上海 明天…", "example.com", "news.example.org", "example.net", "cd app && ./gradlew test…",
+            "x".repeat(60) + "…", "pdf", null, null), details)
+    }
+
+    @Test
+    fun theStepBeingTakenIsTheCallThatStarted() {
+        val steps = threadSteps(listOf(
+            tool("search_web", """{"query":"a"}"""),
+            tool("search_web", """{"query":"b"}""", output = null),
+            tool("search_web", """{"query":"c"}""", output = null),
+        ))
+        assertEquals("b", steps.current(mapOf(steps[1].toolCallId!! to 1L))?.detail)
+        // Not started yet: the model is still writing the newest call.
+        assertEquals("c", steps.current(emptyMap())?.detail)
+        assertEquals(null, steps.take(1).current(emptyMap()))
     }
 
     @Test

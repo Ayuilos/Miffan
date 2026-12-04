@@ -276,6 +276,7 @@
   <string name="chat_page_edit_nickname">Изменить ник</string>
   <string name="chat_page_edit_title">Изменить название</string>
   <string name="chat_page_edit_title_warning">Сначала начните чат, прежде чем редактировать название</string>
+  <string name="chat_page_error_interrupted">Задача прервалась. Выполненные шаги сохранены; отправьте «продолжай», чтобы продолжить</string>
   <string name="chat_page_export_format">Формат экспорта</string>
   <string name="chat_page_export_image">Экспортировать как изображение</string>
   <string name="chat_page_export_image_desc">Экспортировать переписку как изображение PNG</string>
@@ -646,6 +647,8 @@
   <string name="setting_display_page_enable_message_generation_haptic_effect_title">Тактильный эффект при генерации сообщения</string>
   <string name="setting_display_page_font_size_preview">Это **пример** текста чата</string>
   <string name="setting_display_page_font_size_title">Размер шрифта чата</string>
+  <string name="setting_display_page_keep_awake_desc">Задачи продолжаются при выключенном экране, расход батареи выше. Если выключить, долгая задача может приостановиться, пока экран выключен</string>
+  <string name="setting_display_page_keep_awake_title">Не давать телефону засыпать во время задач</string>
   <string name="setting_display_page_live_update_notification">Уведомление об обновлении в реальном времени</string>
   <string name="setting_display_page_live_update_notification_desc">Показывать уведомления об обновлениях в реальном времени во время генерации сообщений (Android 15+)</string>
   <string name="setting_display_page_message_jumper_position_desc">Переместить переходчик сообщений влево</string>
@@ -1779,6 +1782,7 @@
   <string name="im_thread_error_busy">Сейчас занят. Попробуйте чуть позже</string>
   <string name="im_thread_error_network">Сеть подвисла, ответ не получен</string>
   <string name="im_thread_error_reply">Ответ не получен. Попробуйте снова</string>
+  <string name="im_thread_error_interrupted">Задача прервалась. Нажмите «Повторить», чтобы продолжить с места остановки</string>
   <string name="im_thread_error_tools_off">Эта модель не умеет вызывать инструменты, поэтому веб-поиск и другие инструменты недоступны</string>
   <string name="im_thread_retry">Повторить</string>
   <string name="im_thread_dismiss">Закрыть</string>

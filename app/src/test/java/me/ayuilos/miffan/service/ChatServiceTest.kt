@@ -26,6 +26,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.uuid.Uuid
@@ -112,6 +113,80 @@ class ChatServiceTest {
         assertNull(conversation.copy(messageNodes = listOf(MessageNode.of(UIMessage.assistant("")))).completedAssistantReplyId())
         val pending = reply.copy(parts = reply.parts + tool("approval", "ask_user", ToolApprovalState.Pending))
         assertNull(conversation.copy(messageNodes = listOf(MessageNode.of(pending))).completedAssistantReplyId())
+    }
+
+    @Test
+    fun `a cut-short reply goes on only when its tools already did something`() {
+        fun conversation(vararg messages: UIMessage) = Conversation(assistantId = Uuid.random(), messageNodes = messages.toList().toLinearMessageNodes())
+        val done = tool("done", "search_web", ToolApprovalState.Auto).copy(output = listOf(UIMessagePart.Text("{}")))
+        val reply = UIMessage.assistant("我先查一下")
+        assertTrue(conversation(UIMessage.user("查"), reply.copy(parts = reply.parts + done)).canContinueReply())
+        // Nothing to keep: the request failed before any call returned, or no reply exists yet.
+        assertFalse(conversation(UIMessage.user("查"), reply).canContinueReply())
+        assertFalse(conversation(UIMessage.user("查")).canContinueReply())
+        assertFalse(conversation(UIMessage.user("查"), reply.copy(parts = reply.parts + tool("a", "search_web", ToolApprovalState.Auto))).canContinueReply())
+        // A waiting approval is the owner's to answer, not something to run past.
+        val waiting = reply.copy(parts = reply.parts + done + tool("ask", WORKSPACE_SHELL_TOOL_NAME, ToolApprovalState.Pending))
+        assertFalse(conversation(UIMessage.user("查"), waiting).canContinueReply())
+    }
+
+    @Test
+    fun `calls a cut-short turn left without a result are told apart from refused ones`() {
+        val done = tool("done", "search_web", ToolApprovalState.Auto).copy(output = listOf(UIMessagePart.Text("{}")))
+        val cut = tool("cut", WORKSPACE_SHELL_TOOL_NAME, ToolApprovalState.Approved)
+        val waiting = tool("ask", WORKSPACE_SHELL_TOOL_NAME, ToolApprovalState.Pending)
+        val settled = UIMessage.assistant("").copy(parts = listOf(done, cut, waiting)).settleInterruptedTools().getTools()
+        assertEquals(done, settled[0])
+        assertTrue(settled[1].isExecuted)
+        assertTrue("interrupted" in (settled[1].output.single() as UIMessagePart.Text).text)
+        // Not a refusal: the owner's approval stands on record.
+        assertEquals(ToolApprovalState.Approved, settled[1].approvalState)
+        assertEquals(waiting, settled[2])
+        val whole = UIMessage.assistant("好了").copy(parts = listOf(done))
+        assertEquals(whole, whole.settleInterruptedTools())
+    }
+
+    @Test
+    fun `a message written after the app closed mid-turn does not call the unfinished call cancelled`() {
+        fun conversation(vararg messages: UIMessage) = Conversation(
+            assistantId = Uuid.random(),
+            messageNodes = messages.toList().toLinearMessageNodes(),
+        )
+        val done = tool("done", "search_web", ToolApprovalState.Auto).copy(output = listOf(UIMessagePart.Text("{}")))
+        val cut = tool("cut", WORKSPACE_SHELL_TOOL_NAME, ToolApprovalState.Approved)
+        val waiting = tool("ask", WORKSPACE_SHELL_TOOL_NAME, ToolApprovalState.Pending)
+        val reply = UIMessage.assistant("").copy(parts = listOf(done, cut, waiting))
+        val c = conversation(UIMessage.user("查"), reply)
+
+        val settled = c.settleCutShortReply()
+        val tools = settled.currentMessages.last().settleUnfinishedTools(repliedInChat = true).getTools()
+
+        val cutTool = tools.single { it.toolCallId == "cut" }
+        assertTrue((cutTool.output.single() as UIMessagePart.Text).text.contains("interrupted"))
+        assertEquals(ToolApprovalState.Approved, cutTool.approvalState)
+        assertTrue(tools.single { it.toolCallId == "ask" }.approvalState.isRepliedInChat)
+        assertEquals(done, tools.single { it.toolCallId == "done" })
+
+        val userLast = conversation(UIMessage.user("查"))
+        assertSame(userLast, userLast.settleCutShortReply())
+        val finishedOnly = conversation(
+            UIMessage.user("查"),
+            UIMessage.assistant("").copy(parts = listOf(done)),
+        )
+        assertSame(finishedOnly, finishedOnly.settleCutShortReply())
+    }
+
+    @Test
+    fun `a cut-short notice shows only in its own conversation`() {
+        val chat = Uuid.random()
+        val other = Uuid.random()
+        val interruptedChat = ChatError(error = GenerationInterruptedException("cut short"), conversationId = chat)
+        val interruptedOther = ChatError(error = GenerationInterruptedException("cut short"), conversationId = other)
+        val plainOther = ChatError(error = IllegalStateException("other"), conversationId = other)
+        val plainWithoutConversation = ChatError(error = IllegalStateException("plain"), conversationId = null)
+        val errors = listOf(interruptedChat, interruptedOther, plainOther, plainWithoutConversation)
+
+        assertEquals(listOf(interruptedChat, plainOther, plainWithoutConversation), errors.shownIn(chat))
     }
 
     @Test

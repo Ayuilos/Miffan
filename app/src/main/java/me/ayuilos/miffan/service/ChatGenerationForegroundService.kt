@@ -7,20 +7,27 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import me.ayuilos.miffan.AppScope
 import me.ayuilos.miffan.CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID
 import me.ayuilos.miffan.R
 import me.ayuilos.miffan.RouteActivity
+import me.ayuilos.miffan.data.datastore.SettingsStore
 import me.ayuilos.miffan.utils.notificationSmallIcon
 import org.koin.android.ext.android.inject
 import kotlin.uuid.Uuid
@@ -42,6 +49,8 @@ class ChatGenerationForegroundService : Service() {
 
         const val NOTIFICATION_ID = 2002
 
+        private const val WAKE_STRETCH_MILLIS = 10 * 60 * 1000L
+
         private var instance: ChatGenerationForegroundService? = null
         private val starting = mutableMapOf<Uuid, CompletableDeferred<Boolean>>()
         private var keeper: GenerationKeepAlive? = null
@@ -54,6 +63,7 @@ class ChatGenerationForegroundService : Service() {
                     withContext(Dispatchers.Main.immediate) {
                         instance?.takeIf { it.isForeground }?.let { service ->
                             service.activeGenerations[id.toString()] = conversationId.toString()
+                            service.keepAwakeWhileGenerating()
                             // The process already owns an FGS; do not request a new background start.
                             return@withContext true
                         }
@@ -106,10 +116,14 @@ class ChatGenerationForegroundService : Service() {
     private val activeGenerations = linkedMapOf<String, String>()
     private var isForeground = false
 
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wakeKeeper: Job? = null
+
     /** The newest start request; stopping is skipped while a newer acquire is still pending. */
     private var latestStartId = 0
     private val appScope: AppScope by inject()
     private val chatService: ChatService by inject()
+    private val settingsStore: SettingsStore by inject()
 
     override fun onCreate() {
         super.onCreate()
@@ -132,6 +146,7 @@ class ChatGenerationForegroundService : Service() {
         if (instance === this) instance = null
         starting.values.forEach { it.complete(false) }
         activeGenerations.clear()
+        keepAwakeWhileGenerating()
         if (isForeground) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             isForeground = false
@@ -167,6 +182,7 @@ class ChatGenerationForegroundService : Service() {
         }
         activeGenerations[generationId] = conversationId
         updateForegroundNotification(conversationId)
+        keepAwakeWhileGenerating()
         if (isForeground) instance = this
         ready.complete(isForeground)
     }
@@ -177,6 +193,7 @@ class ChatGenerationForegroundService : Service() {
 
     private fun releaseId(id: String) {
         activeGenerations.remove(id)
+        keepAwakeWhileGenerating()
         if (activeGenerations.isEmpty()) {
             stopWhenIdle()
         } else {
@@ -188,12 +205,14 @@ class ChatGenerationForegroundService : Service() {
         try {
             val notification = buildNotification(conversationId)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceCompat.startForeground(
-                    this,
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-                )
+                // A data-sync service may run six hours a day (Android 15), then every turn is stopped; an agent's
+                // task has no such bound, so that type is only what is fallen back on.
+                try {
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Special-use FGS refused; using data sync", e)
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
@@ -201,7 +220,41 @@ class ChatGenerationForegroundService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "Failed to enter foreground", e)
             activeGenerations.clear()
+            keepAwakeWhileGenerating()
             stopSelf()
+        }
+    }
+
+    /**
+     * Holds the processor awake while a turn runs. A foreground service keeps the process alive but not the phone
+     * awake, so with the screen off a turn's own work (a command, a tool) would stall until the phone next woke.
+     * The lock is taken a stretch at a time and renewed, so it cannot outlast this service by more than a stretch.
+     * The owner can turn this off in settings (DisplaySetting.keepAwakeDuringTasks).
+     */
+    private fun keepAwakeWhileGenerating() {
+        if (activeGenerations.isEmpty()) {
+            wakeKeeper?.cancel()
+            wakeKeeper = null
+            wakeLock?.takeIf { it.isHeld }?.let { runCatching { it.release() } }
+            return
+        }
+        if (wakeKeeper != null) return
+        val lock = wakeLock ?: getSystemService(PowerManager::class.java)
+            ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "miffan:generation")
+            ?.apply { setReferenceCounted(false) }
+            ?.also { wakeLock = it }
+            ?: return
+        wakeKeeper = appScope.launch(Dispatchers.Main.immediate) {
+            settingsStore.settingsFlow.map { it.displaySetting.keepAwakeDuringTasks }.distinctUntilChanged().collectLatest { keep ->
+                if (!keep) {
+                    lock.takeIf { it.isHeld }?.let { runCatching { it.release() } }
+                    return@collectLatest
+                }
+                while (true) {
+                    runCatching { lock.acquire(WAKE_STRETCH_MILLIS) }
+                    delay(WAKE_STRETCH_MILLIS / 2)
+                }
+            }
         }
     }
 

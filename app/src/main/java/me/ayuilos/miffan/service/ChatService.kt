@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.update
@@ -73,6 +74,7 @@ import me.rerere.ai.ui.isEmptyUIMessage
 import me.rerere.common.android.Logging
 import me.ayuilos.miffan.data.ai.GenerationChunk
 import me.ayuilos.miffan.data.ai.GenerationHandler
+import me.ayuilos.miffan.data.ai.PROGRESS_UPDATES_PROMPT
 import me.ayuilos.miffan.data.ai.TranslationHandler
 import me.ayuilos.miffan.data.ai.mcp.McpManager
 import org.koin.java.KoinJavaComponent.getKoin
@@ -148,6 +150,7 @@ import java.time.LocalDate
 import me.ayuilos.miffan.data.model.recentChatsReferenceEnabled
 import me.ayuilos.miffan.data.partner.withPartnerOwnerNote
 import me.ayuilos.miffan.data.thread.ThreadContext
+import me.ayuilos.miffan.data.thread.listPreviewText
 import me.ayuilos.miffan.data.model.fillModelSnapshots
 import me.ayuilos.miffan.data.model.Assistant
 import me.ayuilos.miffan.data.db.entity.WorkspaceEntity
@@ -283,6 +286,35 @@ internal fun UIMessage.settleUnfinishedTools(repliedInChat: Boolean): UIMessage 
     if (repliedInChat && finishedAt != null && settled !== this) settled.copy(finishedAt = finishedAt) else settled
 }
 
+/** The turn writing a conversation's newest reply ended with the app, not with the reply. */
+class GenerationInterruptedException(message: String) : Exception(message)
+
+/**
+ * Whether the newest reply can go on from where it stopped rather than be written again: it holds work worth
+ * keeping (a tool call with its result) and is not waiting for the owner.
+ */
+internal fun Conversation.canContinueReply(): Boolean = currentMessages.lastOrNull()?.let { reply ->
+    reply.role == MessageRole.ASSISTANT && reply.getTools().any { it.isExecuted } && reply.getTools().none { it.isPending }
+} == true
+
+/**
+ * Ends the tool calls a cut-short turn left without a result, so the turn can go on. Nobody refused them (compare
+ * [settleUnfinishedTools]): the model is told it is not known whether they ran.
+ */
+internal fun UIMessage.settleInterruptedTools(): UIMessage = finishPendingTools { tool ->
+    if (tool.isPending) tool else tool.copy(output = listOf(UIMessagePart.Text(INTERRUPTED_TOOL_OUTPUT)))
+}
+
+/** [this] with the calls its newest reply was left with by a cut-short turn ended (see [settleInterruptedTools]); [this] itself when there are none. */
+internal fun Conversation.settleCutShortReply(): Conversation {
+    val reply = currentMessages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT } ?: return this
+    val settled = reply.settleInterruptedTools()
+    return if (settled == reply) this else updateMessage(reply.id) { settled }
+}
+
+private const val INTERRUPTED_TOOL_OUTPUT =
+    """{"status":"interrupted","error":"The app stopped before this call returned. It may not have run, or only partly. Check what it left before calling it again."}"""
+
 internal fun Conversation.hasPendingToolApprovals(): Boolean = currentMessageNodes.any { node ->
     node.currentMessage.parts.any { part ->
         part is UIMessagePart.Tool && part.isPending
@@ -392,6 +424,10 @@ data class ChatError(
 internal fun List<ChatError>.withoutToolsOffNotice(conversationId: Uuid): List<ChatError> =
     filterNot { it.conversationId == conversationId && it.solution == ChatErrorSolution.EnableModelTools }
 
+/** [this] as the chat page of [conversationId] shows it: a cut-short notice belongs to its own conversation only. */
+internal fun List<ChatError>.shownIn(conversationId: Uuid): List<ChatError> =
+    filter { it.error !is GenerationInterruptedException || it.conversationId == conversationId }
+
 enum class ChatErrorSolution {
     CheckTitleModelSettings,
 
@@ -440,6 +476,7 @@ class ChatService(
     private val backgroundModelHealth: BackgroundModelHealth = BackgroundModelHealth(),
     private val recentErrorStore: me.ayuilos.miffan.data.bugreport.RecentErrorStore? = null,
     private val computerControl: RemoteComputerControl? = null,
+    private val unfinishedTurns: UnfinishedTurns? = null,
 ) {
     // workspace 系统提示注入 (依赖 workspaceRepository, 故在类内构造)
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository) { workspaceId ->
@@ -453,9 +490,29 @@ class ChatService(
     // 统一会话管理
     private val sessions = ConversationSessions()
 
+    /** Conversations whose last turn ended with the app and that have had no turn since. */
+    private val cutShort: MutableSet<Uuid> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     // 错误状态
     private val _errors = MutableStateFlow<List<ChatError>>(emptyList())
     val errors: StateFlow<List<ChatError>> = _errors.asStateFlow()
+
+    init {
+        // Turns the last run of the app left unfinished: professional mode's card shows this message, and the IM thread words it itself.
+        unfinishedTurns?.takeLeftBehind()?.takeIf { it.isNotEmpty() }?.let { left ->
+            cutShort.addAll(left)
+            appScope.launch {
+                left.forEach { id ->
+                    val conversation = runCatching { conversationRepo.getConversationById(id) }.getOrNull()
+                    // A partner's own view of a group chat has no thread to say it in; the group's turn simply ended.
+                    if (conversation != null && conversation.chatId == null) addError(
+                        GenerationInterruptedException(context.getString(R.string.chat_page_error_interrupted)), id,
+                        title = context.getString(R.string.error_title_generation),
+                    )
+                }
+            }
+        }
+    }
 
     fun addError(
         error: Throwable,
@@ -567,11 +624,25 @@ class ChatService(
         return getOrCreateSession(conversationId).connected
     }
 
+    fun getRunningToolsFlow(conversationId: Uuid): StateFlow<Map<String, Long>> {
+        return getOrCreateSession(conversationId).runningTools
+    }
+
     fun getMessageQueueFlow(conversationId: Uuid): StateFlow<MessageQueueState> {
         return getOrCreateSession(conversationId).messageQueue
     }
 
     fun getConversationJobs(): Flow<Map<Uuid, Job?>> = sessions.jobs()
+
+    /** The owner's messages waiting behind a turn in [assistantId]'s own thread, by segment. */
+    fun getQueuedOwnerMessages(assistantId: Uuid): Flow<Map<Uuid, MessageQueueState>> = sessions.queues().map { queues ->
+        queues.mapNotNull { (id, queue) ->
+            val conversation = sessions[id]?.state?.value
+            if (conversation?.assistantId != assistantId || conversation.chatId != null) return@mapNotNull null
+            val own = queue.messages.filter { it.origin == null }
+            if (own.isEmpty()) null else id to queue.copy(messages = own)
+        }.toMap()
+    }.distinctUntilChanged()
 
     private fun launchGenerationJob(
         conversationId: Uuid,
@@ -586,9 +657,12 @@ class ChatService(
                 generationId = generationId,
                 conversationId = conversationId,
             )
+            unfinishedTurns?.begin(conversationId)
             try {
                 block()
             } finally {
+                unfinishedTurns?.end(conversationId)
+                cutShort.remove(conversationId)
                 // The turn may have held a computer; it never outlives the generation.
                 computerControl?.release(conversationId.toString())
                 if (foregroundStarted) {
@@ -817,6 +891,12 @@ class ChatService(
                     session.enqueueMessage(message)
                     return@launchGenerationJob
                 }
+                // The app closed on this conversation's last turn: nobody cancelled the calls it left unfinished.
+                if (cutShort.remove(conversationId)) {
+                    val current = session.state.value
+                    val settled = current.settleCutShortReply()
+                    if (settled !== current) saveConversation(conversationId, settled)
+                }
                 if (message.origin == null) finishInterruptedPendingTools(conversationId, repliedInChat = true)
 
                 val currentConversation = session.state.value
@@ -927,6 +1007,29 @@ class ChatService(
             }
         }
 
+    }
+
+    /**
+     * Goes on with the newest reply from where it stopped (see [canContinueReply]): what its tools did stays, and the
+     * model is asked for the next step. Does nothing when there is no such reply; callers then regenerate instead.
+     */
+    fun continueGeneration(conversationId: Uuid) {
+        val session = getOrCreateSession(conversationId)
+        launchGenerationJob(conversationId) {
+            try {
+                val conversation = session.state.value
+                if (!conversation.canContinueReply()) return@launchGenerationJob
+                // Left as they are, calls without a result make the whole reply invalid, and it would be dropped.
+                val settled = conversation.settleCutShortReply()
+                if (settled !== conversation) saveConversation(conversationId, settled)
+                handleMessageComplete(conversationId)
+                _generationDoneFlow.emit(conversationId)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                session.pauseQueue()
+                addError(e, conversationId, title = context.getString(R.string.error_title_generation))
+            }
+        }
     }
 
     // ---- 处理工具调用审批 ----
@@ -1325,6 +1428,7 @@ class ChatService(
                 model = model,
                 processingStatus = session.processingStatus,
                 connected = session.connected,
+                runningTools = session.runningTools,
                 messages = generationMessages,
                 assistant = assistant,
                 conversationId = conversationId,
@@ -1343,6 +1447,8 @@ class ChatService(
                     ThreadContext.build(conversationRepo, assistant.id, conversation.id)
                 } else {
                     null
+                }, PROGRESS_UPDATES_PROMPT.takeIf {
+                    settings.isImMode && conversation.chatId == null && model.abilities.contains(ModelAbility.TOOL)
                 }, me.ayuilos.miffan.data.bugreport.bugReportSuggestionHint(access, settings))
                     .joinToString("\n\n").takeIf { it.isNotBlank() },
                 memories = if (assistant.useGlobalMemory) {
@@ -1523,6 +1629,11 @@ class ChatService(
                     updateAt = Instant.now()
                 )
                 updateConversation(conversationId, updatedConversation)
+                // A reply that failed half way keeps what it had: retrying goes on from there.
+                if (cause != null && cause !is CancellationException) {
+                    runCatching { saveConversation(conversationId, updatedConversation) }
+                        .onFailure { Logging.log(TAG, "saving the failed reply: $it") }
+                }
                 if (cause == null) {
                     // Observe only persisted approvals, outside the streaming hot path.
                     saveConversation(conversationId, updatedConversation)
@@ -1530,7 +1641,7 @@ class ChatService(
                         AppEvent.ChatGenerationEnded(
                             conversationId = conversationId,
                             senderName = senderName,
-                            contentPreview = if (conversation.chatId == null) updatedConversation.currentMessages.lastOrNull()?.toText()?.take(50)?.trim() ?: "" else null,
+                            contentPreview = if (conversation.chatId == null) updatedConversation.currentMessages.lastOrNull()?.listPreviewText()?.take(50)?.trim() ?: "" else null,
                             pendingApprovals = updatedConversation.pendingApprovalTools(),
                         )
                     )
@@ -1549,6 +1660,14 @@ class ChatService(
                                 AppEvent.ChatGenerationUpdate(conversationId, lastMessage, senderName)
                             )
                         }
+                    }
+
+                    // Saved as the turn goes, so one cut short (the app closed, the request failed) keeps its work.
+                    GenerationChunk.Checkpoint -> try {
+                        saveConversation(conversationId, getConversationFlow(conversationId).value)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        Logging.log(TAG, "saving the turn so far: $e")
                     }
                 }
             }

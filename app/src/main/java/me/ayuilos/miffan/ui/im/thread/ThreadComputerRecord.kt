@@ -37,8 +37,8 @@ internal data class ComputerRecordStep(
  * A step inside the partner's own mini box: the file and command tools that [threadSteps] words, aimed at a Space,
  * and handing a file from it to the owner (that tool has no workspace target of its own).
  */
-internal fun UIMessagePart.Tool.isMiniBoxStep(): Boolean =
-    !isComputerTool() && inMiniBox() && threadSteps(listOf(this)).isNotEmpty()
+internal fun UIMessagePart.Tool.isMiniBoxStep(cache: ThreadToolCache = ThreadToolCache()): Boolean =
+    !isComputerTool() && inMiniBox() && cache.step(this) != null
 
 internal fun UIMessagePart.Tool.inMiniBox(): Boolean =
     workspaceTarget?.kind == WorkspaceEntity.KIND_SPACE || toolName == SPACE_HANDOFF_TOOL
@@ -102,12 +102,16 @@ internal fun UIMessagePart.Tool.interruptsOwner(): Boolean =
 internal fun List<ComputerRecordStep>.currentStep(): ComputerRecordStep? = lastOrNull { it.running } ?: lastOrNull()
 
 /** The reply is still at its computer work: its latest thing that counts is a computer or mini box call, not text. */
-internal fun computerWorkIsLive(parts: List<UIMessagePart>, streaming: Boolean): Boolean {
+internal fun computerWorkIsLive(
+    parts: List<UIMessagePart>,
+    streaming: Boolean,
+    cache: ThreadToolCache = ThreadToolCache(),
+): Boolean {
     if (!streaming) return false
     val last = parts.lastOrNull { part ->
         part is UIMessagePart.Tool || part is UIMessagePart.ServerTool || part is UIMessagePart.Text && part.text.isNotBlank()
     }
-    return last is UIMessagePart.Tool && (last.isComputerTool() || last.isMiniBoxStep())
+    return last is UIMessagePart.Tool && (last.isComputerTool() || last.isMiniBoxStep(cache))
 }
 
 /** Where a computer action points on the screenshot it was given, as fractions of its width and height. */

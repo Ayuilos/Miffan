@@ -39,6 +39,7 @@ import me.ayuilos.miffan.data.repository.ConversationRepository
 import me.ayuilos.miffan.data.repository.FavoriteRepository
 import me.ayuilos.miffan.service.ChatError
 import me.ayuilos.miffan.service.ChatService
+import me.ayuilos.miffan.service.shownIn
 import me.ayuilos.miffan.ui.hooks.writeStringPreference
 import me.ayuilos.miffan.ui.hooks.ChatInputState
 import me.ayuilos.miffan.utils.AppAnalytics
@@ -137,11 +138,12 @@ class ChatVM(
     }.stateIn(viewModelScope, SharingStarted.Lazily, null)
 
     // 错误状态
-    val errors: StateFlow<List<ChatError>> = chatService.errors
+    val errors: StateFlow<List<ChatError>> = chatService.errors.map { it.shownIn(_conversationId) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, chatService.errors.value.shownIn(_conversationId))
 
     fun dismissError(id: Uuid) = chatService.dismissError(id)
 
-    fun clearAllErrors() = chatService.clearAllErrors()
+    fun clearAllErrors() = errors.value.forEach { chatService.dismissError(it.id) }
 
     // 生成完成
     val generationDoneFlow: SharedFlow<Uuid> = chatService.generationDoneFlow

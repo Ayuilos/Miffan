@@ -21,7 +21,9 @@ import me.ayuilos.miffan.data.model.Conversation
 import me.ayuilos.miffan.data.model.MessageOrigin
 import me.ayuilos.miffan.data.model.MessageRef
 import me.ayuilos.miffan.service.ChatService
+import me.ayuilos.miffan.service.canContinueReply
 import me.ayuilos.miffan.service.hasPendingToolApprovals
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import java.time.Instant
@@ -291,6 +293,18 @@ class ThreadService(
     suspend fun regenerate(assistantId: Uuid, segmentId: Uuid, message: UIMessage) {
         chatService.openThreadSegment(segmentId, assistantId)
         chatService.regenerateAtMessage(segmentId, message)
+    }
+
+    /**
+     * Tries a failed or cut-short reply of [segment] again: goes on from where it stopped when its tools already
+     * did something, and otherwise answers the latest user message again.
+     */
+    suspend fun retry(assistantId: Uuid, segment: Conversation) {
+        chatService.openThreadSegment(segment.id, assistantId)
+        val current = chatService.readThreadSegment(segment.id) ?: segment
+        if (current.canContinueReply()) return chatService.continueGeneration(segment.id)
+        val message = current.currentMessages.lastOrNull { it.role == MessageRole.USER } ?: return
+        chatService.regenerateAtMessage(segment.id, message)
     }
 
     /** Approves, declines or answers a tool call waiting for the user, loading its segment first. */

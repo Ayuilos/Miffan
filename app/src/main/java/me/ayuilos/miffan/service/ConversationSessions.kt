@@ -53,4 +53,17 @@ internal class ConversationSessions {
             }
         }
     }
+
+    /** The messages waiting behind a turn, of the sessions that have any. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun queues(): Flow<Map<Uuid, MessageQueueState>> = version.flatMapLatest {
+        val current = sessions.values.toList()
+        if (current.isEmpty()) {
+            flowOf(emptyMap())
+        } else {
+            combine(current.map { session -> session.messageQueue.map { queue -> session.id to queue } }) { pairs ->
+                pairs.filter { it.second.messages.isNotEmpty() }.toMap()
+            }
+        }
+    }
 }

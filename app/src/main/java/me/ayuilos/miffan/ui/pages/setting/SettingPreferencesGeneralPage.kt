@@ -191,6 +191,18 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                         },
                     )
                     item(
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_keep_awake_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_keep_awake_desc)) },
+                        trailingContent = {
+                            Switch(
+                                checked = displaySetting.keepAwakeDuringTasks,
+                                onCheckedChange = {
+                                    updateDisplaySetting(displaySetting.copy(keepAwakeDuringTasks = it))
+                                }
+                            )
+                        },
+                    )
+                    item(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_skip_crop_image_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_skip_crop_image_desc)) },
                         trailingContent = {

@@ -22,6 +22,9 @@ const val PARTNER_ADDED_EVENT = "partner_added"
 sealed interface TimelineItem {
     val key: String
 
+    /** Why a sent message has not been taken up: a turn is under way before it, or the queue stands still after a stop or a failure. */
+    enum class Queued { Waiting, Held }
+
     /** Time label shown before a message after a long pause or a change of day. */
     data class DateSeparator(val at: Instant) : TimelineItem {
         override val key: String get() = "date-${at.toEpochMilli()}"
@@ -50,6 +53,8 @@ sealed interface TimelineItem {
         val streaming: Boolean,
         /** The newest settled assistant reply of its segment. */
         val canRegenerate: Boolean,
+        /** Set for a message of the owner's that its segment has not taken up yet. */
+        val queued: Queued? = null,
     ) : TimelineItem {
         val message: UIMessage get() = node.message
         val ref: MessageRef get() = MessageRef(segmentId, node.message.id)
@@ -166,16 +171,29 @@ object ThreadTimeline {
             .flatMap { segment ->
                 val path = segment.currentMessageNodes
                 val newest = path.lastOrNull()
-                path.mapNotNull { node ->
-                    if (node.origin is MessageOrigin.Partner || node.role !in visibleRoles || !seenMessages.add(node.message.id)) return@mapNotNull null
+                // Where the segment's latest reply so far is shown.
+                var replyAt: Instant? = null
+                path.mapIndexedNotNull { index, node ->
+                    if (node.origin is MessageOrigin.Partner || node.role !in visibleRoles || !seenMessages.add(node.message.id)) return@mapIndexedNotNull null
                     // Replies are placed when they arrive, as in a messenger: a finished reply at its
                     // finishing time, a reply still being written at the bottom.
                     val at = when {
-                        node.role != MessageRole.ASSISTANT -> node.message.createdAt.toJavaInstant()
+                        node.role != MessageRole.ASSISTANT -> {
+                            val sent = node.message.createdAt.toJavaInstant()
+                            // Sent while the reply before it was being written and taken up only after that reply:
+                            // it reads as what followed the reply, not as a second question asked before it. Topics
+                            // put together after running side by side are told apart by their answers overlapping.
+                            val before = replyAt
+                            if (before != null && sent < before &&
+                                path.drop(index + 1).firstOrNull { it.role == MessageRole.ASSISTANT }
+                                    ?.let { it.message.createdAt.toJavaInstant() >= before } != false
+                            ) before else sent
+                        }
                         segment.id in generatingSegmentIds && node.id == newest?.id ->
                             maxOf(now, node.message.createdAt.toJavaInstant())
                         else -> (node.message.finishedAt ?: node.message.createdAt).toJavaInstant()
                     }
+                    if (node.role == MessageRole.ASSISTANT) replyAt = at
                     Entry(segment, node, at, order++)
                 }
             }

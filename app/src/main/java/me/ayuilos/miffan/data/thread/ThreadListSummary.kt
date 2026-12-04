@@ -31,10 +31,20 @@ class ThreadListDigest(
     val lastActivity: Instant?,
     /** Arrival times (epoch millis) of the partner's replies among the digested messages. */
     private val replyArrivals: LongArray,
+    /** The newest digested message is a reply of the partner's. */
+    private val newestIsReply: Boolean,
     /** One of the digested messages holds a tool call the owner has not answered. */
     val hasPendingTool: Boolean,
 ) {
-    fun summary(readAt: Long) = ThreadListSummary(preview, previewKind, fromUser, lastActivity, replyArrivals.count { it > readAt })
+    /**
+     * While the thread's turn is under way ([working]), the reply being written is not counted yet;
+     * it counts once the turn ends.
+     */
+    fun summary(readAt: Long, working: Boolean = false): ThreadListSummary {
+        val unread = replyArrivals.count { it > readAt }
+        val writing = if (working && newestIsReply && replyArrivals.first() > readAt) 1 else 0
+        return ThreadListSummary(preview, previewKind, fromUser, lastActivity, unread - writing)
+    }
 }
 
 object ThreadListSummaries {
@@ -66,6 +76,7 @@ object ThreadListSummaries {
             lastActivity = last?.arrivedAt(),
             replyArrivals = visible.filter { it.role == MessageRole.ASSISTANT }
                 .map { it.message.arrivedAt().toEpochMilli() }.toLongArray(),
+            newestIsReply = lastNode?.role == MessageRole.ASSISTANT,
             hasPendingTool = recentNewestFirst.any { node -> node.message.parts.any { it is UIMessagePart.Tool && it.isPending } },
         )
     }

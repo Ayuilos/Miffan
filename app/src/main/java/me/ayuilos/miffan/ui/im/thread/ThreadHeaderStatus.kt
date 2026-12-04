@@ -64,7 +64,9 @@ internal fun threadHeaderStatus(
         when (part) {
             is UIMessagePart.Text -> if (part.text.isNotBlank()) return ThreadHeaderStatus.Typing
             is UIMessagePart.Reasoning -> return ThreadHeaderStatus.Thinking
-            is UIMessagePart.Tool, is UIMessagePart.ServerTool -> return ThreadHeaderStatus.UsingTools
+            is UIMessagePart.Tool -> return if (part.isExecuted && reply.segmentId in connection.connected) ThreadHeaderStatus.Thinking
+                else ThreadHeaderStatus.UsingTools
+            is UIMessagePart.ServerTool -> return ThreadHeaderStatus.UsingTools
             is UIMessagePart.Image, is UIMessagePart.Audio, is UIMessagePart.Video -> return ThreadHeaderStatus.Typing
             else -> Unit
         }

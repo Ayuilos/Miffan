@@ -57,7 +57,7 @@ class ImageSetupApprovalTest {
         return GenerationHandler(mockk(), manager, JsonInstant, mockk(), mockk(), mockk())
     }
 
-    private fun lastMessages(chunks: List<GenerationChunk>) = (chunks.last() as GenerationChunk.Messages).messages
+    private fun lastMessages(chunks: List<GenerationChunk>) = chunks.filterIsInstance<GenerationChunk.Messages>().last().messages
 
     @Test fun setupAlwaysPausesEvenWithComputerAutomaticModeAndShellNoAsk() = runTest {
         val imageTool = tool()

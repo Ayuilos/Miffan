@@ -84,6 +84,7 @@ import me.ayuilos.miffan.ui.im.thread.ThreadAvatar
 import me.ayuilos.miffan.ui.im.thread.ThreadPartnerMessage
 import me.ayuilos.miffan.ui.im.thread.ThreadStep
 import me.ayuilos.miffan.ui.im.thread.ThreadStepRecord
+import me.ayuilos.miffan.ui.im.thread.ThreadToolCache
 import me.ayuilos.miffan.ui.im.thread.ThreadToolPrompt
 import me.ayuilos.miffan.ui.im.thread.isPartnerMessage
 import me.ayuilos.miffan.ui.im.thread.partnerTurnLiveStatus
@@ -209,7 +210,8 @@ internal fun PartnerChatPage(chatId: Uuid, vm: PartnerChatVM = koinViewModel { p
                 val activity = state?.activity?.get(partner.id) ?: PartnerTurnActivity(connected = partner.id in state?.connected.orEmpty())
                 val liveStatus = partnerTurnLiveStatus(activity.parts, activity.connected, online) ?: return@forEach
                 item("typing-${partner.id}") {
-                    val steps = remember(activity.parts) { threadSteps(activity.parts) }
+                    val toolCache = remember { ThreadToolCache() }
+                    val steps = remember(activity.parts) { threadSteps(activity.parts, toolCache) }
                     if (steps.isNotEmpty()) {
                         PartnerChatLiveStepsRow(partner, liveStatus, steps)
                     } else {

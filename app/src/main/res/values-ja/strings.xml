@@ -276,6 +276,7 @@
   <string name="chat_page_edit_nickname">ニックネームを編集</string>
   <string name="chat_page_edit_title">タイトルを編集</string>
   <string name="chat_page_edit_title_warning">まずチャットしてからタイトルを編集してください</string>
+  <string name="chat_page_error_interrupted">作業が中断されました。完了した手順は残っています。「続けて」と送ると続きから再開します</string>
   <string name="chat_page_export_format">エクスポート形式</string>
   <string name="chat_page_export_image">画像としてエクスポート</string>
   <string name="chat_page_export_image_desc">会話をPNG画像としてエクスポート</string>
@@ -646,6 +647,8 @@
   <string name="setting_display_page_enable_message_generation_haptic_effect_title">メッセージ生成時の触覚効果</string>
   <string name="setting_display_page_font_size_preview">午前4時、海棠の花がまだ眠っていないのを見た。私はよくこうして、誰もいない夜にひとり目を覚まし、思う——もし今この瞬間、誰かが私のことを思っていてくれたなら、それだけでいい。</string>
   <string name="setting_display_page_font_size_title">チャットフォントサイズ</string>
+  <string name="setting_display_page_keep_awake_desc">画面がオフでもタスクを続けます。電池の消費は増えます。オフにすると、長いタスクは画面オフの間止まることがあります</string>
+  <string name="setting_display_page_keep_awake_title">タスク実行中はスリープさせない</string>
   <string name="setting_display_page_live_update_notification">ライブアップデート通知</string>
   <string name="setting_display_page_live_update_notification_desc">メッセージ生成中のリアルタイム通知アップデートを表示（Android 15以降）</string>
   <string name="setting_display_page_message_jumper_position_desc">メッセージジャンパーを左側に移動</string>
@@ -1779,6 +1782,7 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="im_thread_error_busy">混み合っています。少し待って再試行してください</string>
   <string name="im_thread_error_network">通信が不安定で返信を受信できませんでした</string>
   <string name="im_thread_error_reply">返信が届きませんでした。再試行してください</string>
+  <string name="im_thread_error_interrupted">作業が中断されました。再試行で続きから再開します</string>
   <string name="im_thread_error_tools_off">このモデルはツールを使えないため、ウェブ検索などは使えません</string>
   <string name="im_thread_retry">再試行</string>
   <string name="im_thread_dismiss">閉じる</string>

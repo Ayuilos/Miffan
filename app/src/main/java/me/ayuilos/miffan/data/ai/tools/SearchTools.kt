@@ -52,6 +52,7 @@ fun createSearchTools(settings: Settings): Set<Tool> {
                     val service = SearchService.getService(options)
                     service.parameters(options)
                 },
+                concurrent = settings.searchTakesCallsSideBySide(),
                 execute = {
                     val options = settings.searchServices.getOrElse(
                         index = settings.searchServiceSelected,
@@ -99,6 +100,7 @@ fun createSearchTools(settings: Settings): Set<Tool> {
                         val service = SearchService.getService(options)
                         service.scrapingParameters(options)
                     },
+                    concurrent = settings.searchTakesCallsSideBySide(),
                     execute = {
                         val options = settings.searchServices.getOrElse(
                             index = settings.searchServiceSelected,
@@ -116,3 +118,13 @@ fun createSearchTools(settings: Settings): Set<Tool> {
         }
     }
 }
+
+/**
+ * Whether the selected search service takes several requests at once. Those that run on the phone (a Bing page,
+ * the owner's own script) or allow one request a second (Brave's free plan) take them one by one.
+ */
+private fun Settings.searchTakesCallsSideBySide(): Boolean =
+    when (searchServices.getOrElse(searchServiceSelected) { SearchServiceOptions.DEFAULT }) {
+        is SearchServiceOptions.BingLocalOptions, is SearchServiceOptions.CustomJsOptions, is SearchServiceOptions.BraveOptions -> false
+        else -> true
+    }

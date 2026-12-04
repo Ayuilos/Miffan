@@ -123,6 +123,8 @@ val appModule = module {
             backgroundModelHealth = get(),
             recentErrorStore = get(),
             computerControl = get(),
+            unfinishedTurns = me.ayuilos.miffan.service.UnfinishedTurns(
+                get<android.app.Application>().getSharedPreferences("unfinished_turns", android.content.Context.MODE_PRIVATE)),
         )
     }
 

@@ -135,6 +135,9 @@ class AgentThreadVM(
     /** Sent messages still being routed; shown immediately until the segment records them. */
     private val pending = MutableStateFlow<List<UIMessage>>(emptyList())
 
+    /** Sent messages waiting in a segment behind its turn: where each waits, and whether that queue stands still. */
+    private val queued = MutableStateFlow<Map<Uuid, Pair<Uuid, TimelineItem.Queued>>>(emptyMap())
+
     private val _replyTarget = MutableStateFlow<TimelineItem.Message?>(null)
 
     /** Message the next send replies to; shown above the composer. */
@@ -206,6 +209,21 @@ class AgentThreadVM(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
+    /** When each tool call now running started (epoch millis), by tool call id, for the time shown next to the step. */
+    val runningToolStarts: StateFlow<Map<String, Long>> = chatService.getConversationJobs()
+        .map { jobs -> jobs.keys }
+        .distinctUntilChanged()
+        .flatMapLatest { ids ->
+            if (ids.isEmpty()) {
+                flowOf(emptyMap())
+            } else {
+                combine(ids.map { chatService.getRunningToolsFlow(it) }) { running ->
+                    running.fold(emptyMap<String, Long>()) { all, tools -> all + tools }
+                }
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
     private val catalog: StateFlow<List<ThreadCatalogEntry>?> = threadRepository.observeCatalog(assistantId)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
@@ -254,14 +272,14 @@ class AgentThreadVM(
         noticeSource.observe(assistantId),
         generatingSegmentIds,
         _topicFilter,
-        pending,
-    ) { indexed, notices, generating, filter, pending ->
+        combine(pending, queued) { pending, queued -> pending to queued },
+    ) { indexed, notices, generating, filter, (pending, queued) ->
         val segments = indexed.segments
         val items = ThreadTimeline.build(segments.orEmpty(), notices, generating, filter,
             topicIndices = indexed.indices, earlierSegmentIds = indexed.earlier, previews = quotePreviews)
         val shown = items.mapNotNullTo(HashSet()) { (it as? TimelineItem.Message)?.message?.id }
         val outgoing = pending.filter { it.id !in shown }
-        ThreadTimelineState(if (outgoing.isEmpty()) items else items.withPending(outgoing), loaded = segments != null)
+        ThreadTimelineState(if (outgoing.isEmpty()) items else items.withPending(outgoing, queued), loaded = segments != null)
     }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, ThreadTimelineState(emptyList(), loaded = false))
@@ -357,6 +375,25 @@ class AgentThreadVM(
             }.distinctUntilChanged()
             combine(visible, arrivals) { shown, _ -> shown }.collect { shown ->
                 if (shown) listState.markRead(assistantId)
+            }
+        }
+        // A queued message shows like one still being routed, also when the page was left and opened again, and
+        // stays shown from leaving the queue until its segment records it.
+        viewModelScope.launch {
+            chatService.getQueuedOwnerMessages(assistantId).collect { queues ->
+                queued.value = buildMap {
+                    queues.forEach { (segmentId, queue) ->
+                        val state = if (queue.paused) TimelineItem.Queued.Held else TimelineItem.Queued.Waiting
+                        queue.messages.forEach { put(it.id, segmentId to state) }
+                    }
+                }
+                pending.update { outgoing ->
+                    val known = outgoing.mapTo(HashSet()) { it.id }
+                    outgoing + queues.values.flatMap { it.messages }.filter { it.id !in known }.map { message ->
+                        UIMessage(id = message.id, role = MessageRole.USER, parts = message.content)
+                            .let { if (message.createdAt != null) it.copy(createdAt = message.createdAt) else it }
+                    }
+                }
             }
         }
         // A pending message is released once its segment shows it, so it never flickers.
@@ -484,14 +521,13 @@ class AgentThreadVM(
     }
 
     /**
-     * Retries a failed reply in [segmentId] by answering its latest user message again. Unlike
-     * [regenerate], this also works when the failure happened before any reply existed.
+     * Retries a failed reply in [segmentId]: a reply whose tools already did something goes on from there, any other
+     * is answered again from its user message. Unlike [regenerate], this also works when no reply existed yet.
      */
     fun retry(segmentId: Uuid) {
         viewModelScope.launch {
             val segment = segments.value.firstOrNull { it.id == segmentId } ?: return@launch
-            val message = segment.currentMessages.lastOrNull { it.role == MessageRole.USER } ?: return@launch
-            threadService.regenerate(assistantId, segmentId, message)
+            threadService.retry(assistantId, segment)
         }
     }
 
@@ -515,6 +551,15 @@ class AgentThreadVM(
     /** Answers a tool call that asks the user a question. */
     fun answerToolQuestion(item: TimelineItem.Message, toolCallId: String, answer: String) {
         viewModelScope.launch { threadService.answerTool(assistantId, item.segmentId, toolCallId, approved = true, answer = answer) }
+    }
+
+    /** Sends a queued message now: the turn it waits behind is stopped and it is answered next. */
+    fun sendQueuedNow(item: TimelineItem.Message) = chatService.sendQueuedMessageImmediately(item.segmentId, item.message.id)
+
+    /** Takes a queued message back before the partner has seen it. */
+    fun removeQueued(item: TimelineItem.Message) {
+        chatService.removeQueuedMessage(item.segmentId, item.message.id)
+        pending.update { outgoing -> outgoing.filter { it.id != item.message.id } }
     }
 
     /** Stops every generating segment of this thread. */
@@ -552,14 +597,20 @@ class AgentThreadVM(
     }
 }
 
-/** Appends not-yet-routed messages after the timeline, followed by a typing row. */
-private fun List<TimelineItem>.withPending(outgoing: List<UIMessage>): List<TimelineItem> {
+/**
+ * Appends the messages no segment shows yet after the timeline: those still being routed, followed by a typing row,
+ * and those [queued] in their segment behind its turn.
+ */
+private fun List<TimelineItem>.withPending(
+    outgoing: List<UIMessage>,
+    queued: Map<Uuid, Pair<Uuid, TimelineItem.Queued>>,
+): List<TimelineItem> {
     val base = filterNot { it is TimelineItem.Typing }
     val typing = filterIsInstance<TimelineItem.Typing>().firstOrNull()
     val last = base.lastOrNull { it is TimelineItem.Message } as? TimelineItem.Message
     val pendingItems = outgoing.mapIndexed { index, message ->
         TimelineItem.Message(
-            segmentId = PENDING_SEGMENT,
+            segmentId = queued[message.id]?.first ?: PENDING_SEGMENT,
             node = MessageNode.of(message),
             at = Instant.now(),
             topicIndex = last?.topicIndex ?: 0,
@@ -567,9 +618,12 @@ private fun List<TimelineItem>.withPending(outgoing: List<UIMessage>): List<Time
             groupedWithPrevious = index > 0 || last?.message?.role == MessageRole.USER,
             streaming = false,
             canRegenerate = false,
+            queued = queued[message.id]?.second,
         )
     }
-    return base + pendingItems + TimelineItem.Typing(typing?.segmentIds.orEmpty())
+    // A queued message knows its segment and waits there; only routing shows the partner as about to answer.
+    val routing = outgoing.any { it.id !in queued }
+    return base + pendingItems + if (routing) listOf(TimelineItem.Typing(typing?.segmentIds.orEmpty())) else listOfNotNull(typing)
 }
 
 /** Segment id of messages that are still being routed. */

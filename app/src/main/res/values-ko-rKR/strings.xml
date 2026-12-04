@@ -276,6 +276,7 @@
   <string name="chat_page_edit_nickname">이름 편집</string>
   <string name="chat_page_edit_title">제목 편집</string>
   <string name="chat_page_edit_title_warning">제목을 편집하려면 먼저 채팅하세요</string>
+  <string name="chat_page_error_interrupted">작업이 중단됐어요. 끝낸 단계는 남아 있어요. ‘계속’이라고 보내면 이어서 해요</string>
   <string name="chat_page_export_format">내보내기 형식</string>
   <string name="chat_page_export_image">이미지로 내보내기</string>
   <string name="chat_page_export_image_desc">대화를 PNG 이미지로 내보내기</string>
@@ -646,6 +647,8 @@
   <string name="setting_display_page_enable_message_generation_haptic_effect_title">메시지 생성 진동 효과 활성화</string>
   <string name="setting_display_page_font_size_preview">새벽 네 시, 해당화가 잠들지 않은 것을 보았다. 나는 자주 이렇게, 아무도 없는 밤에 홀로 깨어, 생각한다 — 지금 이 순간 누군가도 나를 생각하고 있다면, 그것으로 충분하다.</string>
   <string name="setting_display_page_font_size_title">채팅 글꼴 크기</string>
+  <string name="setting_display_page_keep_awake_desc">화면이 꺼져도 작업을 계속하며 배터리를 더 사용합니다. 끄면 화면이 꺼진 동안 긴 작업이 멈출 수 있습니다</string>
+  <string name="setting_display_page_keep_awake_title">작업 중 절전 모드 방지</string>
   <string name="setting_display_page_live_update_notification">실시간 업데이트 알림</string>
   <string name="setting_display_page_live_update_notification_desc">메시지 생성 중 실시간 알림 업데이트 표시 (Android 15+)</string>
   <string name="setting_display_page_message_jumper_position_desc">메시지 점퍼를 왼쪽으로 이동</string>
@@ -1779,6 +1782,7 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="im_thread_error_busy">조금 바빠요. 잠시 후 다시 시도해 주세요</string>
   <string name="im_thread_error_network">네트워크가 느려 답장을 받지 못했어요</string>
   <string name="im_thread_error_reply">답장을 받지 못했어요. 다시 시도해 주세요</string>
+  <string name="im_thread_error_interrupted">작업이 중단됐어요. 다시 시도하면 멈춘 곳부터 이어서 해요</string>
   <string name="im_thread_error_tools_off">이 모델은 도구를 사용할 수 없어 웹 검색 등은 사용할 수 없어요</string>
   <string name="im_thread_retry">다시 시도</string>
   <string name="im_thread_dismiss">닫기</string>

@@ -2,17 +2,22 @@ package me.ayuilos.miffan.ui.im
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.launch
 import me.ayuilos.miffan.data.datastore.Settings
 import me.ayuilos.miffan.data.datastore.SettingsStore
@@ -35,10 +40,14 @@ import me.ayuilos.miffan.data.thread.ThreadListPrefs
 import me.ayuilos.miffan.data.thread.ThreadListState
 import me.ayuilos.miffan.data.thread.ThreadListSummaries
 import me.ayuilos.miffan.service.ChatService
+import me.ayuilos.miffan.ui.im.thread.ChatLiveStatus
+import me.ayuilos.miffan.ui.im.thread.chatLiveStatus
+import me.ayuilos.miffan.utils.NetworkMonitor
 import me.ayuilos.miffan.utils.UpdateChecker
 import me.ayuilos.miffan.utils.UpdateInfo
 import me.ayuilos.miffan.utils.UpdatePresentation
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
 
 /** One row of the Chats tab: a partner's thread, or a chat between partners. */
@@ -92,6 +101,7 @@ class ImHomeVM(
     private val listState: ThreadListState,
     private val partnerChatService: PartnerChatService,
     private val updateChecker: UpdateChecker,
+    private val networkMonitor: NetworkMonitor,
 ) : ViewModel() {
     val settings: StateFlow<Settings> = settingsStore.settingsFlow
 
@@ -141,7 +151,7 @@ class ImHomeVM(
                     conversation.id,
                     ThreadStamp(conversation.updateAt.toEpochMilli(), stamped.nodeCount, stamped.revisionSum, zoneId),
                 )
-                val summary = digest.summary(readAt = prefs.readAt[key] ?: 0L)
+                val summary = digest.summary(readAt = prefs.readAt[key] ?: 0L, working = conversation.id in jobIds)
                 val waiting = assistant.id in waitingElsewhere || digest.hasPendingTool
                 val lastActivity = maxOf(summary.lastActivity ?: conversation.updateAt, conversation.updateAt)
                 val pinned = organization.isPinned(assistant.id)
@@ -172,6 +182,38 @@ class ImHomeVM(
         }
         // Read by both the Chats list and the Partners tab's lights; summarizing threads is not cheap.
         .shareIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), replay = 1)
+
+    /**
+     * What each partner at work is doing right now, for the line under its name in the Chats list; with several
+     * topics under way, the one whose status changed last. Kept apart from [threads] so a step taken does not
+     * summarize the list again, and worked out a few times a second at most, not on every streamed chunk.
+     */
+    internal val liveStatus: StateFlow<Map<Uuid, ChatLiveStatus>> = chatService.getConversationJobs()
+        .map { it.keys }
+        .distinctUntilChanged()
+        .flatMapLatest { ids ->
+            if (ids.isEmpty()) return@flatMapLatest flowOf(emptyMap())
+            val changes = AtomicLong()
+            combine(ids.map { id ->
+                combine(
+                    chatService.getConversationFlow(id), chatService.getConnectedFlow(id),
+                    chatService.getRunningToolsFlow(id), networkMonitor.online,
+                ) { conversation, connected, starts, online ->
+                    { conversation.assistantId to chatLiveStatus(conversation.currentMessageNodes.lastOrNull()?.message, connected, online, starts) }
+                }.conflate()
+                    .transform { status ->
+                        emit(status())
+                        delay(LIVE_STATUS_INTERVAL_MS)
+                    }
+                    .distinctUntilChanged()
+                    .map { (assistant, status) -> Triple(assistant, status, changes.incrementAndGet()) }
+            }) { states ->
+                states.groupBy { it.first }.mapValues { (_, topics) -> topics.maxBy { it.third }.second }
+            }
+        }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     /** Each partner's own thread by partner, for the Partners tab's working and waiting lights. */
     val partnerThreads: StateFlow<Map<Uuid, ImChatItem>> = threads.map { items -> items.associateBy { it.assistant.id } }
@@ -277,5 +319,8 @@ class ImHomeVM(
 
     private companion object {
         const val RECENT_MESSAGES = 40
+
+        /** How often a partner's status in the Chats list is worked out again while its reply streams. */
+        private const val LIVE_STATUS_INTERVAL_MS = 300L
     }
 }

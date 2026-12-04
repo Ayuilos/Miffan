@@ -420,7 +420,8 @@ fun AgentThreadPage(
                 onToolApprovals = { ids, approved -> vm.answerToolApprovals(item, ids, approved) },
                 onToolAnswer = { id, answer -> vm.answerToolQuestion(item, id, answer) },
                 computer = computer, onComputerScreen = { nav.navigate(Screen.PartnerScreen(assistantId.toString())) },
-                assistant = assistant, connection = connection)
+                assistant = assistant, connection = connection,
+                onSendNow = { vm.sendQueuedNow(item) }, onRemoveQueued = { vm.removeQueued(item) })
                 starter?.takeIf { it.greetingId == item.message.id }?.let { starter ->
                     ThreadStarterQuiz(assistant, starter, enabled = generating.isEmpty()) {
                         followLatest = true
@@ -491,7 +492,7 @@ fun AgentThreadPage(
                 },
                 LocalThreadPartnerChatState provides partnerChatState,
             ) {
-                timelineList()
+                RunningToolStarts(vm, timelineList)
             }
         }
         if (!loaded) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -649,6 +650,13 @@ fun AgentThreadPage(
 
 /** Rows of one kind reuse each other's compositions while scrolling; a message bubble never becomes a date line. */
 private fun timelineContentType(item: TimelineItem): Any = item::class
+
+/** Gives the rows the start times of running tool calls; a change recomposes this and their readers, not the page. */
+@Composable
+private fun RunningToolStarts(vm: AgentThreadVM, content: @Composable () -> Unit) {
+    val starts by vm.runningToolStarts.collectAsStateWithLifecycle()
+    CompositionLocalProvider(LocalRunningToolStarts provides starts, content = content)
+}
 
 /**
  * A list state that starts over, where the last one was, whenever [scope] changes. A LazyListState measured inside a

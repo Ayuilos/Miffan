@@ -71,6 +71,7 @@ import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.Cloud
 import me.rerere.hugeicons.stroke.Computer
 import me.rerere.hugeicons.stroke.Earth
+import me.rerere.hugeicons.stroke.Energy
 import me.rerere.hugeicons.stroke.InformationCircle
 import me.rerere.hugeicons.stroke.Link01
 import me.rerere.hugeicons.stroke.Notification01
@@ -200,6 +201,10 @@ internal fun ImMeTab(vm: ImHomeVM, innerPadding: PaddingValues, listState: LazyL
                         trailing = {
                             ImRowValue(stringResource(if (settings.displaySetting.enableNotificationOnMessageGeneration) R.string.im_me_on else R.string.im_me_off))
                         })
+                    ImCardDivider()
+                    ImSwitchRow(stringResource(R.string.setting_display_page_keep_awake_title), settings.displaySetting.keepAwakeDuringTasks, { on ->
+                        vm.updateSettings { it.copy(displaySetting = it.displaySetting.copy(keepAwakeDuringTasks = on)) }
+                    }, icon = HugeIcons.Energy)
                     ImCardDivider()
                     ImListRow(HugeIcons.VolumeHigh, stringResource(R.string.im_me_read_aloud), { navController.navigate(Screen.ImReadAloud) },
                         trailing = { ImRowValue(readAloudServiceName(settings)) })

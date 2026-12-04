@@ -39,6 +39,32 @@ class ThreadListSummariesTest {
         assertEquals(PreviewKind.IMAGE, ThreadListSummaries.summarize(listOf(image), 0, utc).previewKind)
         assertEquals(PreviewKind.EMPTY, ThreadListSummaries.summarize(emptyList(), 0, utc).previewKind)
     }
+    @Test
+    fun aReplyStillBeingWrittenIsNotUnreadYet() {
+        val digest = ThreadListSummaries.digest(
+            listOf(
+                msg(MessageRole.ASSISTANT, 5, UIMessagePart.Text("writing")),
+                msg(MessageRole.USER, 4, UIMessagePart.Text("question")),
+                msg(MessageRole.ASSISTANT, 1, UIMessagePart.Text("older reply")),
+            ),
+            utc,
+        )
+        val readAt = Instant.parse("2026-10-05T21:02:00Z").toEpochMilli()
+        assertEquals(1, digest.summary(readAt).unread)
+        assertEquals(0, digest.summary(readAt, working = true).unread)
+        assertEquals(2, digest.summary(0).unread)
+        assertEquals(1, digest.summary(0, working = true).unread)
+
+        val ownerNewest = ThreadListSummaries.digest(
+            listOf(
+                msg(MessageRole.USER, 5, UIMessagePart.Text("question")),
+                msg(MessageRole.ASSISTANT, 4, UIMessagePart.Text("reply")),
+            ),
+            utc,
+        )
+        assertEquals(1, ownerNewest.summary(0, working = true).unread)
+    }
+
     @Test fun eventUsesSummaryWithoutOwnerPrefixOrUnreadIncrement() {
         val event = msg(MessageRole.USER, 5, UIMessagePart.Text("model payload"))
             .copy(origin = me.ayuilos.miffan.data.model.MessageOrigin.Event("debug", "arrived"))

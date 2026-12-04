@@ -46,6 +46,8 @@ import me.ayuilos.miffan.ui.components.ui.ChainOfThought
 import me.ayuilos.miffan.ui.modifier.shimmer
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.ToolDecision
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
@@ -69,14 +71,33 @@ internal fun threadLiveStatus(parts: List<UIMessagePart>, streaming: Boolean, co
             is UIMessagePart.Text -> if (part.text.isNotBlank()) return null
             is UIMessagePart.Reasoning -> return R.string.im_thread_status_thinking
             // A partner message has its own line in the reply, which already says it is asking; a drawing has its placeholder.
-            is UIMessagePart.Tool -> return if (part.approvalState is ToolApprovalState.Pending || part.isPartnerMessage() ||
-                part.isImageGeneration()) null else toolStatus(part.toolName)
+            is UIMessagePart.Tool -> return when {
+                part.approvalState is ToolApprovalState.Pending || part.isPartnerMessage() || part.isImageGeneration() -> null
+                !part.isExecuted -> toolStatus(part.toolName)
+                connected -> R.string.im_thread_status_thinking
+                !online -> R.string.im_thread_status_offline
+                else -> R.string.im_thread_tools_working
+            }
             is UIMessagePart.ServerTool -> return toolStatus(part.toolName)
             is UIMessagePart.Image, is UIMessagePart.Audio, is UIMessagePart.Video -> return null
             else -> Unit
         }
     }
     return waitingStatus(connected, online).label
+}
+
+/** What the Chats list says a partner at work is doing: [step] in its own words while a call is under way, else [label]. */
+internal data class ChatLiveStatus(@StringRes val label: Int, val step: ThreadStep? = null)
+
+/**
+ * The line for a partner whose reply is under way; [last] is the newest message of that conversation, the owner's
+ * own until the reply has begun. Says the same as the thread does: [threadLiveStatus] and the step being taken.
+ */
+internal fun chatLiveStatus(last: UIMessage?, connected: Boolean, online: Boolean, starts: Map<String, Long>): ChatLiveStatus {
+    val reply = last?.takeIf { it.role == MessageRole.ASSISTANT } ?: return ChatLiveStatus(waitingStatus(connected, online).label)
+    val label = threadLiveStatus(reply.parts, streaming = true, connected, online) ?: return ChatLiveStatus(R.string.im_chats_typing)
+    // Only calls without a result yet can be the step under way, and wording those reads no output.
+    return ChatLiveStatus(label, threadSteps(reply.parts.filter { it is UIMessagePart.Tool && !it.isExecuted }).current(starts))
 }
 
 /** What a partner in a partner chat is doing right now, or null while an approval card speaks for it. */
@@ -199,10 +220,18 @@ internal fun ThreadToolPrompt(
     }
 }
 
+/** [label], or the step of [steps] being taken right now in its own words, with how long it has run. */
 @Composable
-internal fun ThreadLiveStatus(@StringRes label: Int) {
-    Text(stringResource(slowAwareLabel(label)), Modifier.shimmer(isLoading = true), style = MaterialTheme.typography.bodyLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant)
+internal fun ThreadLiveStatus(@StringRes label: Int, steps: List<ThreadStep> = emptyList()) {
+    val starts = LocalRunningToolStarts.current
+    val step = steps.current(starts)
+    val elapsed = stepElapsed(step?.toolCallId?.let(starts::get))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(step?.text() ?: stringResource(slowAwareLabel(label)), Modifier.weight(1f, fill = false).shimmer(isLoading = true),
+            style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        elapsed?.let { Text(it, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1) }
+    }
 }
 
 /** The question and the user's choice, kept as part of the conversation rather than as process. */
@@ -402,12 +431,13 @@ internal fun toolRecordTitle(tool: UIMessagePart.Tool): String {
  * the status. While the thread welcomes the user back, the big partner from the welcome flies here.
  */
 @Composable
-internal fun ThreadLiveStatusRow(assistant: Assistant?, phase: AssistantGenerationPhase, @StringRes label: Int) {
+internal fun ThreadLiveStatusRow(assistant: Assistant?, phase: AssistantGenerationPhase, @StringRes label: Int,
+    steps: List<ThreadStep> = emptyList()) {
     Row(Modifier.fillMaxWidth().padding(top = 16.dp, start = 2.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         ThreadPartnerHandOff(Modifier.size(32.dp)) { modifier ->
             ThreadAvatar(assistant, phase.takeIf { it != AssistantGenerationPhase.None } ?: AssistantGenerationPhase.Waiting, modifier = modifier)
         }
-        ThreadLiveStatus(label)
+        ThreadLiveStatus(label, steps)
     }
 }

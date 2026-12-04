@@ -281,6 +281,7 @@
   <string name="chat_page_edit_nickname">编辑昵称</string>
   <string name="chat_page_edit_title">编辑标题</string>
   <string name="chat_page_edit_title_warning">请先聊天再编辑标题吧</string>
+  <string name="chat_page_error_interrupted">任务被中断了，已完成的步骤已保留，发送“继续”可以接着做</string>
   <string name="chat_page_export_format">导出格式</string>
   <string name="chat_page_export_image">导出为图片</string>
   <string name="chat_page_export_image_desc">将对话导出为PNG图片</string>
@@ -685,6 +686,8 @@
   <string name="setting_display_page_enable_message_generation_haptic_effect_title">消息生成触觉反馈</string>
   <string name="setting_display_page_font_size_preview">凌晨四点钟，看到海棠花未眠。我常常这样，在无人的夜里独自醒着，想，若有人此刻也在想我，那就好了。</string>
   <string name="setting_display_page_font_size_title">聊天字体大小</string>
+  <string name="setting_display_page_keep_awake_desc">息屏后任务继续执行，会多耗一些电。关闭后，长任务可能在息屏时暂停</string>
+  <string name="setting_display_page_keep_awake_title">任务进行时保持唤醒</string>
   <string name="setting_display_page_live_update_notification">实时更新通知</string>
   <string name="setting_display_page_live_update_notification_desc">在生成消息时显示实时通知更新（Android 15+）</string>
   <string name="setting_display_page_message_jumper_position_desc">将消息导航移到左侧</string>
@@ -1782,6 +1785,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="im_thread_error_busy">现在有点忙，等会儿再试试</string>
   <string name="im_thread_error_network">网络有点卡，没收到回复</string>
   <string name="im_thread_error_reply">没收到回复，再试一次吧</string>
+  <string name="im_thread_error_interrupted">任务被中断了，点重试从中断处继续</string>
   <string name="im_thread_error_tools_off">这个模型不支持调用工具，联网搜索等功能暂时用不了</string>
   <string name="im_thread_retry">重试</string>
   <string name="im_thread_dismiss">关闭</string>

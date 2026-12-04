@@ -276,6 +276,7 @@
   <string name="chat_page_edit_nickname">編輯暱稱</string>
   <string name="chat_page_edit_title">編輯標題</string>
   <string name="chat_page_edit_title_warning">請先聊天再編輯標題吧</string>
+  <string name="chat_page_error_interrupted">任務被中斷了，已完成的步驟已保留，傳送「繼續」可以接著做</string>
   <string name="chat_page_export_format">匯出格式</string>
   <string name="chat_page_export_image">匯出為圖片</string>
   <string name="chat_page_export_image_desc">將對話匯出為PNG圖片</string>
@@ -646,6 +647,8 @@
   <string name="setting_display_page_enable_message_generation_haptic_effect_title">訊息生成觸覺回饋</string>
   <string name="setting_display_page_font_size_preview">凌晨四點鐘，看到海棠花未眠。我常常這樣，在無人的夜裡獨自醒著，想，若有人此刻也在想我，那就好了。</string>
   <string name="setting_display_page_font_size_title">聊天字體大小</string>
+  <string name="setting_display_page_keep_awake_desc">螢幕關閉後任務繼續執行，會多耗一些電。關閉後，長任務可能在螢幕關閉時暫停</string>
+  <string name="setting_display_page_keep_awake_title">任務進行時保持喚醒</string>
   <string name="setting_display_page_live_update_notification">即時更新通知</string>
   <string name="setting_display_page_live_update_notification_desc">在訊息產生期間顯示即時通知更新（Android 15+）</string>
   <string name="setting_display_page_message_jumper_position_desc">將訊息跳轉按鈕移至左側</string>
@@ -1777,6 +1780,7 @@
   <string name="im_thread_error_busy">現在有點忙，等一下再試試</string>
   <string name="im_thread_error_network">網路有點卡，沒有收到回覆</string>
   <string name="im_thread_error_reply">沒有收到回覆，再試一次吧</string>
+  <string name="im_thread_error_interrupted">任務被中斷了，點重試從中斷處繼續</string>
   <string name="im_thread_error_tools_off">這個模型不支援呼叫工具，聯網搜尋等功能暫時無法使用</string>
   <string name="im_thread_retry">重試</string>
   <string name="im_thread_dismiss">關閉</string>

@@ -62,5 +62,8 @@ class ThreadHeaderStatusTest {
         assertEquals(ThreadHeaderStatus.Thinking, status(UIMessagePart.Reasoning("嗯…", finishedAt = null)))
         assertEquals(ThreadHeaderStatus.UsingTools, status(UIMessagePart.Reasoning("查一下"), UIMessagePart.Tool("1", "search", "{}")))
         assertEquals(ThreadHeaderStatus.Typing, status(UIMessagePart.Tool("1", "search", "{}"), UIMessagePart.Text("查到了")))
+        val done = UIMessagePart.Tool("1", "search", "{}", output = listOf(UIMessagePart.Text("{}")))
+        assertEquals(ThreadHeaderStatus.Thinking, status(done))
+        assertEquals(ThreadHeaderStatus.UsingTools, status(done, connected = false))
     }
 }

@@ -38,3 +38,14 @@ internal fun buildMemoryPrompt(memories: List<AssistantMemory>) =
         append("</memory_rules>")
         appendLine()
     }
+
+/**
+ * Easy mode shows a reply's words but only a short label per tool call, so a long run of calls reads as silence
+ * unless the partner says what it is doing.
+ */
+internal const val PROGRESS_UPDATES_PROMPT = """<progress_updates>
+The owner reads your words, but sees only a short label for each tool call and nothing while a call runs.
+When a request needs several tool calls, say in one short sentence what you are about to do before the first call.
+During long work, add one short sentence when you move on to a new stage or change your approach.
+Do not announce a single quick lookup, do not narrate every call, and do not repeat tool output. Saving memories stays silent.
+</progress_updates>"""

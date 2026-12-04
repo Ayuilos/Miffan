@@ -6,6 +6,8 @@ import me.rerere.ai.ui.ToolApprovalRecord
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.ToolDecision
 import me.rerere.ai.ui.ToolDecisionVia
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -37,6 +39,14 @@ class ThreadLiveStatusTest {
         assertEquals(R.string.im_thread_tools_working,
             threadLiveStatus(listOf(UIMessagePart.Tool("1", "read_file", "{}")), streaming = true, connected = false, online = false))
         assertNull(threadLiveStatus(listOf(UIMessagePart.Text("在的")), streaming = true, connected = false, online = false))
+    }
+
+    @Test
+    fun afterACallFinishesTheReplyIsWithTheModelAgain() {
+        val done = listOf(UIMessagePart.Tool("1", "search_web", "{}", output = listOf(UIMessagePart.Text("{}"))))
+        assertEquals(R.string.im_thread_status_thinking, threadLiveStatus(done, streaming = true, connected = true, online = true))
+        assertEquals(R.string.im_thread_tools_working, threadLiveStatus(done, streaming = true, connected = false, online = true))
+        assertEquals(R.string.im_thread_status_offline, threadLiveStatus(done, streaming = true, connected = false, online = false))
     }
 
     @Test
@@ -115,5 +125,28 @@ class ThreadLiveStatusTest {
             PartnerLiveStatus(R.string.im_thread_tools_running, AssistantGenerationPhase.Waiting),
             partnerTurnLiveStatus(listOf(UIMessagePart.Text("先查一下"), UIMessagePart.Tool("2", "search_web", "{}")), connected = false, online = true),
         )
+    }
+
+    @Test
+    fun theChatsListSaysWhatThePartnerIsDoing() {
+        fun status(vararg parts: UIMessagePart, connected: Boolean = true, starts: Map<String, Long> = emptyMap()) =
+            chatLiveStatus(UIMessage(role = MessageRole.ASSISTANT, parts = parts.toList()), connected, online = true, starts)
+        // Until the reply begins the newest message is the owner's own.
+        assertEquals(ChatLiveStatus(R.string.im_thread_status_connecting), chatLiveStatus(UIMessage.user("查一下"), connected = false, online = true, emptyMap()))
+        assertEquals(ChatLiveStatus(R.string.im_thread_status_offline), chatLiveStatus(null, connected = false, online = false, emptyMap()))
+        assertEquals(ChatLiveStatus(R.string.im_thread_status_thinking), status(UIMessagePart.Reasoning("嗯…", finishedAt = null)))
+        assertEquals(ChatLiveStatus(R.string.im_chats_typing), status(UIMessagePart.Text("查到了")))
+
+        val search = UIMessagePart.Tool("a", "search_web", """{"query":"上海天气"}""")
+        val running = status(UIMessagePart.Text("我先查一下"), search)
+        assertEquals(R.string.im_step_search, running.step?.label)
+        assertEquals("上海天气", running.step?.detail)
+        // Its result is in and the model has it: thinking, with no step under way.
+        val done = search.copy(output = listOf(UIMessagePart.Text("{}")))
+        assertEquals(ChatLiveStatus(R.string.im_thread_status_thinking), status(done))
+        // Of calls running side by side, the one that finished last in the reply does not hide the one still running.
+        val other = UIMessagePart.Tool("b", "search_web", """{"query":"北京天气"}""")
+        val both = status(other, done, starts = mapOf("b" to 1L))
+        assertEquals("北京天气", both.step?.detail)
     }
 }

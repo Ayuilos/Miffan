@@ -30,7 +30,7 @@ data class QueuedMessage(
     val answer: Boolean = true,
     /** The message the user explicitly replied to in the IM timeline. */
     val replyTo: MessageRef? = null,
-    /** When the user sent it; a queued message keeps its place in the timeline. */
+    /** When the user sent it, however long it then waits; the timeline shows it after the reply it waited behind. */
     val createdAt: LocalDateTime? = null,
     /** Who wrote it when not the owner; see [me.ayuilos.miffan.data.model.MessageOrigin]. */
     val origin: me.ayuilos.miffan.data.model.MessageOrigin? = null,
@@ -61,6 +61,9 @@ class ConversationSession(
 
     // 当前请求已收到响应头（模型已连上），见 GenerationHandler
     val connected = MutableStateFlow(false)
+
+    // 正在执行的工具调用及其开始时间（毫秒），见 GenerationHandler
+    val runningTools = MutableStateFlow<Map<String, Long>>(emptyMap())
 
     // 生成任务（内聚在 session 中）
     private val _generationJob = MutableStateFlow<Job?>(null)

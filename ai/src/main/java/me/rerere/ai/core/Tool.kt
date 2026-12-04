@@ -20,6 +20,8 @@ data class Tool(
     val workspaceTarget: WorkspaceToolTargetSnapshot? = null,
     /** App-owned reason for a mandatory approval, persisted on the call for approval UI. */
     val approvalReason: String? = null,
+    /** Only reads, and its service takes several requests at once: calls of one batch may run side by side. */
+    val concurrent: Boolean = false,
     val execute: suspend (JsonElement) -> List<UIMessagePart>
 )
 

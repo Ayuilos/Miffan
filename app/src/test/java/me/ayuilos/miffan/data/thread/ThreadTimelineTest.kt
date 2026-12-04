@@ -236,4 +236,32 @@ class ThreadTimelineTest {
         assertNull(items.text("partner reply").quote)
     }
 
+
+    @Test
+    fun aMessageThatWaitedBehindAReplyShowsAfterIt() {
+        // Sent while the first reply was still being written, answered once that reply was done.
+        val first = msg(MessageRole.USER, "写一篇长文", at(21, 0, 0))
+        val essay = msg(MessageRole.ASSISTANT, "长文", at(21, 0, 5)).copy(finishedAt = at(21, 2, 0))
+        val waited = msg(MessageRole.USER, "再加一段结尾", at(21, 1, 30))
+        val ending = msg(MessageRole.ASSISTANT, "结尾", at(21, 2, 5)).copy(finishedAt = at(21, 2, 30))
+        val stillWaiting = msg(MessageRole.USER, "谢谢", at(21, 1, 40))
+
+        val answered = ThreadTimeline.build(listOf(segment(0, first, essay, waited, ending)), zone = utc)
+        assertEquals(listOf("写一篇长文", "长文", "再加一段结尾", "结尾"), answered.messages().map { it.message.previewText() })
+        // Two that waited keep their turns, and one not answered yet still follows the reply before it.
+        val two = ThreadTimeline.build(listOf(segment(0, first, essay, waited, ending, stillWaiting)), zone = utc)
+        assertEquals(listOf("写一篇长文", "长文", "再加一段结尾", "结尾", "谢谢"), two.messages().map { it.message.previewText() })
+    }
+
+    @Test
+    fun topicsPutTogetherAfterRunningSideBySideKeepTheOrderTheyArrivedIn() {
+        // Two topics answered at the same time and merged later: the second question never waited for the first reply.
+        val slowQ = msg(MessageRole.USER, "查一下航班", at(21, 0, 0))
+        val slowA = msg(MessageRole.ASSISTANT, "航班查到了", at(21, 0, 5)).copy(finishedAt = at(21, 5, 0))
+        val quickQ = msg(MessageRole.USER, "现在几点", at(21, 2, 0))
+        val quickA = msg(MessageRole.ASSISTANT, "九点", at(21, 2, 5)).copy(finishedAt = at(21, 2, 10))
+
+        val items = ThreadTimeline.build(listOf(segment(0, slowQ, slowA, quickQ, quickA)), zone = utc)
+        assertEquals(listOf("查一下航班", "现在几点", "九点", "航班查到了"), items.messages().map { it.message.previewText() })
+    }
 }

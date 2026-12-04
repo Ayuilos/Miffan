@@ -12,6 +12,10 @@ import kotlinx.coroutines.withContext
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -24,6 +28,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.flow.update
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.Serializable
@@ -79,6 +84,9 @@ private val TOOLS_WITHOUT_OUTPUT_TRUNCATION = setOf("search_web")
 private const val MAX_PROVIDER_NETWORK_RETRIES = 3
 private const val INITIAL_PROVIDER_RETRY_DELAY_MS = 1_000L
 
+/** Calls of one batch that may run side by side (see [Tool.concurrent]) share this many slots. */
+private const val MAX_CONCURRENT_TOOL_CALLS = 3
+
 /** A streamed reply reaches the screen at most once per frame of a 60 Hz display. */
 private const val STREAM_UPDATE_INTERVAL_MS = 16L
 
@@ -92,6 +100,12 @@ sealed interface GenerationChunk {
     data class Messages(
         val messages: List<UIMessage>
     ) : GenerationChunk
+
+    /**
+     * The reply so far is worth saving: a call that may have changed something has its result, or a batch of reads
+     * is in. A turn cut short after this is picked up from here rather than run again from the start.
+     */
+    data object Checkpoint : GenerationChunk
 }
 
 class GenerationHandler(
@@ -117,6 +131,8 @@ class GenerationHandler(
         processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
         /** True once the provider answered the current request; false again while the next request (or a retry) is on its way. */
         connected: MutableStateFlow<Boolean> = MutableStateFlow(false),
+        /** When each tool call now executing started (epoch millis), by tool call id. */
+        runningTools: MutableStateFlow<Map<String, Long>> = MutableStateFlow(emptyMap()),
         conversationSystemPrompt: String? = null,
         conversationId: Uuid? = null,
         conversationModeInjectionIds: Set<Uuid> = emptySet(),
@@ -293,6 +309,103 @@ class GenerationHandler(
 
             // Handle tools (execute approved tools, handle denied tools)
             val executedTools = arrayListOf<UIMessagePart.Tool>()
+            // Update last message with executed tools (NOT create TOOL message)
+            suspend fun publishExecutedTools() {
+                val lastMessage = messages.last()
+                val newToolIndexes = if (pendingTools.isEmpty()) {
+                    targetBinder.newToolPartIndexes(lastMessage)
+                } else {
+                    lastMessage.parts.indices.toSet()
+                }
+                val updatedParts = lastMessage.parts.mapIndexed { index, part ->
+                    if (index in newToolIndexes && part is UIMessagePart.Tool) {
+                        executedTools.find { it.toolCallId == part.toolCallId } ?: part
+                    } else part
+                }
+                messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
+                emit(
+                    GenerationChunk.Messages(
+                        messages.transforms(
+                            transformers = outputTransformers,
+                            context = context,
+                            model = model,
+                            assistant = assistant,
+                            settings = settings
+                        )
+                    )
+                )
+            }
+            suspend fun execute(tool: UIMessagePart.Tool): UIMessagePart.Tool {
+                runningTools.update { it + (tool.toolCallId to Clock.System.now().toEpochMilliseconds()) }
+                return runCatching {
+                    val toolDef = toolsInternal.find { toolDef -> toolDef.name == tool.toolName }
+                    val args = runCatching {
+                        json.parseToJsonElement(tool.input.ifBlank { "{}" })
+                    }.getOrElse {
+                        error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}")
+                    }
+                    Log.i(TAG, "generateText: executing tool ${tool.toolName} with args: $args")
+                    val result = withContext(me.ayuilos.miffan.data.revision.CurrentToolCall(tool.toolCallId,
+                        approved = tool.approvalState is ToolApprovalState.Approved)) {
+                        executeToolWithTargetGuard(tool, toolDef, args)
+                    }
+                    val hasShellAccess = toolsInternal.any { it.name == "workspace_shell" }
+                    val annotatedResult = me.ayuilos.miffan.data.ai.tools.appendCardEditNoteToToolOutput(
+                        tool = tool,
+                        output = result,
+                    )
+                    tool.copy(
+                        output = maybeTruncateToolOutput(
+                            tool = tool,
+                            output = annotatedResult,
+                            hasShellAccess = hasShellAccess,
+                            workspaceRoot = localToolOutputRoot,
+                        )
+                    )
+                }.also { _ ->
+                    runningTools.update { it - tool.toolCallId }
+                }.getOrElse {
+                    // 取消必须向上传播，否则停止生成会被误报为工具执行错误
+                    if (it is CancellationException) throw it
+                    it.printStackTrace()
+                    tool.copy(
+                        output = listOf(
+                            UIMessagePart.Text(
+                                json.encodeToString(
+                                    buildJsonObject {
+                                        put(
+                                            "error",
+                                            JsonPrimitive(buildString {
+                                                append("[${it.javaClass.name}] ${it.message}")
+                                                append("\n${it.stackTraceToString()}")
+                                            })
+                                        )
+                                    }
+                                )
+                            )
+                        )
+                    )
+                }
+            }
+            val sideBySide = arrayListOf<UIMessagePart.Tool>()
+            suspend fun executeSideBySide() {
+                val calls = sideBySide.toList()
+                sideBySide.clear()
+                if (calls.isEmpty()) return
+                if (calls.size == 1) {
+                    executedTools += execute(calls.single())
+                    publishExecutedTools()
+                } else coroutineScope {
+                    val results = Channel<UIMessagePart.Tool>(calls.size)
+                    val slots = Semaphore(MAX_CONCURRENT_TOOL_CALLS)
+                    calls.forEach { call -> launch { results.send(slots.withPermit { execute(call) }) } }
+                    repeat(calls.size) {
+                        executedTools += results.receive()
+                        publishExecutedTools()
+                    }
+                }
+                emit(GenerationChunk.Checkpoint)
+            }
             toolsToProcess.forEach { originalTool ->
                 val definition = toolsInternal.find { it.name == originalTool.toolName }
                 val tool = originalTool.recordAutomaticApproval(definition, Clock.System.now().toEpochMilliseconds())
@@ -303,6 +416,14 @@ class GenerationHandler(
                     auditRepository.recordApproval(assistant.id, conversationId, messages.last().id, tool)
                     emit(GenerationChunk.Messages(messages))
                 }
+                if (definition?.concurrent == true &&
+                    (tool.approvalState is ToolApprovalState.Auto || tool.approvalState is ToolApprovalState.Approved)
+                ) {
+                    sideBySide += tool
+                    return@forEach
+                }
+                executeSideBySide()
+                val executedBefore = executedTools.size
                 when (tool.approvalState) {
                     is ToolApprovalState.Denied -> {
                         // Tool was denied by user
@@ -339,86 +460,20 @@ class GenerationHandler(
 
                     else -> {
                         // Auto or Approved - execute the tool
-                        runCatching {
-                            val toolDef = toolsInternal.find { toolDef -> toolDef.name == tool.toolName }
-                            val args = runCatching {
-                                json.parseToJsonElement(tool.input.ifBlank { "{}" })
-                            }.getOrElse {
-                                error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}")
-                            }
-                            Log.i(TAG, "generateText: executing tool ${tool.toolName} with args: $args")
-                            val result = withContext(me.ayuilos.miffan.data.revision.CurrentToolCall(tool.toolCallId,
-                                approved = tool.approvalState is ToolApprovalState.Approved)) {
-                                executeToolWithTargetGuard(tool, toolDef, args)
-                            }
-                            val hasShellAccess = toolsInternal.any { it.name == "workspace_shell" }
-                            val annotatedResult = me.ayuilos.miffan.data.ai.tools.appendCardEditNoteToToolOutput(
-                                tool = tool,
-                                output = result,
-                            )
-                            executedTools += tool.copy(
-                                output = maybeTruncateToolOutput(
-                                    tool = tool,
-                                    output = annotatedResult,
-                                    hasShellAccess = hasShellAccess,
-                                    workspaceRoot = localToolOutputRoot,
-                                )
-                            )
-                        }.onFailure {
-                            // 取消必须向上传播，否则停止生成会被误报为工具执行错误
-                            if (it is CancellationException) throw it
-                            it.printStackTrace()
-                            executedTools += tool.copy(
-                                output = listOf(
-                                    UIMessagePart.Text(
-                                        json.encodeToString(
-                                            buildJsonObject {
-                                                put(
-                                                    "error",
-                                                    JsonPrimitive(buildString {
-                                                        append("[${it.javaClass.name}] ${it.message}")
-                                                        append("\n${it.stackTraceToString()}")
-                                                    })
-                                                )
-                                            }
-                                        )
-                                    )
-                                )
-                            )
-                        }
+                        executedTools += execute(tool)
                     }
                 }
+                if (executedTools.size > executedBefore) {
+                    publishExecutedTools()
+                    emit(GenerationChunk.Checkpoint)
+                }
             }
+            executeSideBySide()
 
             if (executedTools.isEmpty()) {
                 // No results to add (all tools were pending)
                 break
             }
-
-            // Update last message with executed tools (NOT create TOOL message)
-            val lastMessage = messages.last()
-            val newToolIndexes = if (pendingTools.isEmpty()) {
-                targetBinder.newToolPartIndexes(lastMessage)
-            } else {
-                lastMessage.parts.indices.toSet()
-            }
-            val updatedParts = lastMessage.parts.mapIndexed { index, part ->
-                if (index in newToolIndexes && part is UIMessagePart.Tool) {
-                    executedTools.find { it.toolCallId == part.toolCallId } ?: part
-                } else part
-            }
-            messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
-            emit(
-                GenerationChunk.Messages(
-                    messages.transforms(
-                        transformers = outputTransformers,
-                        context = context,
-                        model = model,
-                        assistant = assistant,
-                        settings = settings
-                    )
-                )
-            )
         }
 
     }

@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,6 +81,10 @@ import me.rerere.hugeicons.stroke.ViewOff
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import me.ayuilos.miffan.ui.im.thread.ChatLiveStatus
+import me.ayuilos.miffan.ui.im.thread.slowAwareLabel
+import me.ayuilos.miffan.ui.im.thread.text
+import kotlin.uuid.Uuid
 
 @Composable
 internal fun ImChatsTab(
@@ -95,6 +100,8 @@ internal fun ImChatsTab(
     // Same as "add partner" in the Partners tab: a new partner opens on its profile to be set up.
     val onAddPartner: () -> Unit = { navController.navigate(Screen.AddPartner()) }
     val sections by vm.sections.collectAsStateWithLifecycle()
+    // Handed down unread: only the rows of partners at work follow it.
+    val liveStatus = vm.liveStatus.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("im_ui_hints", Context.MODE_PRIVATE) }
@@ -162,7 +169,7 @@ internal fun ImChatsTab(
         }
         if (current != null) {
             if (current.pinned.isNotEmpty()) item("pinned") { ImPinnedChats(current.pinned, actions) }
-            items(current.ungrouped, key = { it.chatId.toString() }, contentType = { "chat" }) { chat -> ImChatRow(chat, actions) }
+            items(current.ungrouped, key = { it.chatId.toString() }, contentType = { "chat" }) { chat -> ImChatRow(chat, actions, liveStatus) }
             val order = current.allGroups.map { it.id }
             current.groups.forEach { section ->
                 val position = order.indexOf(section.group.id)
@@ -177,7 +184,7 @@ internal fun ImChatsTab(
                         onDelete = { deleting = section.group },
                     )
                 }
-                if (!section.collapsed) items(section.chats, key = { it.chatId.toString() }, contentType = { "chat" }) { chat -> ImChatRow(chat, actions) }
+                if (!section.collapsed) items(section.chats, key = { it.chatId.toString() }, contentType = { "chat" }) { chat -> ImChatRow(chat, actions, liveStatus) }
             }
         }
         if (showHint) item("hint") {
@@ -316,7 +323,7 @@ private fun ImChatGroupHeader(
 }
 
 @Composable
-private fun ImChatRow(chat: ImChatItem, actions: ImChatActions) {
+private fun ImChatRow(chat: ImChatItem, actions: ImChatActions, liveStatus: State<Map<Uuid, ChatLiveStatus>>) {
     val menu = rememberPressMenu()
     Box {
         Row(
@@ -355,7 +362,10 @@ private fun ImChatRow(chat: ImChatItem, actions: ImChatActions) {
                         modifier = Modifier.weight(1f),
                         text = when {
                             chat.waiting -> stringResource(R.string.im_partner_waiting)
-                            chat.typing -> stringResource(R.string.im_chats_typing)
+                            // A partner's own thread says what it is doing, as the thread itself does.
+                            chat.typing -> liveStatus.value[chat.assistant.id]?.takeIf { !chat.isPartnerChat }
+                                ?.let { it.step?.text() ?: stringResource(slowAwareLabel(it.label)) }
+                                ?: stringResource(R.string.im_chats_typing)
                             chat.previewFromUser -> stringResource(R.string.im_p5_you_prefix, preview)
                             chat.previewSender != null && preview.isNotEmpty() ->
                                 stringResource(R.string.im_partner_chat_preview, partnerName(chat.previewSender), preview)

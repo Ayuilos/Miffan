@@ -429,6 +429,7 @@ class PartnerChatActivityAndApprovalUiTest {
                             listState = ThreadListState(context),
                             partnerChatService = fakeService,
                             updateChecker = koin.get(),
+                            networkMonitor = koin.get(),
                         )
                     }
                     ImChatsTab(
