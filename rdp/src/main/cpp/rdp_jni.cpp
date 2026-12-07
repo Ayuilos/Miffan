@@ -1,5 +1,7 @@
 #include <jni.h>
 #include <cerrno>
+#include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -315,9 +317,12 @@ static int readLayer(void* context, void* data, int bytes) {
 static int writeLayer(void* context, const void* data, int bytes) {
     auto* s = static_cast<Session*>(context);
     if (stopped(s)) { errno = EIO; return -1; }
+    if (bytes <= 0) return bytes == 0 ? 0 : -1;
     // One array, kept between writes, instead of a new one for each.
     if (!s->writeScratch || bytes > s->writeScratchCapacity) {
-        jsize capacity = std::max<jsize>(bytes, std::max<jsize>(16 * 1024, s->writeScratchCapacity * 2));
+        const int64_t grown = std::max<int64_t>(16 * 1024, static_cast<int64_t>(s->writeScratchCapacity) * 2);
+        const int64_t target = std::max<int64_t>(bytes, grown);
+        const jsize capacity = static_cast<jsize>(std::min<int64_t>(target, INT32_MAX));
         auto local = s->env->NewByteArray(capacity);
         if (!local) { exception(s); errno = ENOMEM; return -1; }
         auto global = static_cast<jbyteArray>(s->env->NewGlobalRef(local));

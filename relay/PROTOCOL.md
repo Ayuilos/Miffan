@@ -426,6 +426,7 @@ relay 只记录 `hostId`、字节数、分钟数与时间。不得记录帧内�
 | `ch` 为 `media` / `media-dgram` 且 `media.allowed=false` | 403 `media_disabled` |
 | `ch=media-dgram` 且中转未启用 `dgram="udp"` | 403 `dgram_disabled` |
 | `ch=media-dgram` 且在线 connector 未声明 `dgram: true` | 403 `dgram_unsupported` |
+| `ch=p2p` 且在线 connector 未声明 `p2p: true` | 403 `p2p_unsupported` |
 | 全局预算 `closed` | 503 `relay_busy` |
 | `ch` 为 `media` / `media-dgram` 且全局预算 `media_paused` | 503 `relay_busy` |
 | 该电脑任一日/月配额用完 | 429 `quota_exhausted`（`retryAfter` 到重置时间） |
@@ -458,6 +459,7 @@ relay 只记录 `hostId`、字节数、分钟数与时间。不得记录帧内�
 | `media_disabled` | 403 | — | 本中转不提供画面通道 |
 | `dgram_disabled` | 403 | — | 本中转未开启 UDP 数据报转发 |
 | `dgram_unsupported` | 403 | — | 在线电脑的 connector 版本过旧，不支持 `media-dgram` |
+| `p2p_unsupported` | 403 | — | 在线电脑的 connector 版本过旧，不支持 `ch=p2p` 直连协商 |
 | `denied` | — | 4403 | connector 拒绝了设备（端到端握手失败） |
 | `host_offline` | 404 | 4404 | 电脑的 connector 不在线；WebSocket 上：控制连接超过 75 秒没有 `ping`（§5.4） |
 | `host_timeout` | — | 4408 | connector 没有及时接起会话 |

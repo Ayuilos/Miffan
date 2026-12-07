@@ -207,6 +207,7 @@ fun WorkspaceDetailPage(
     }
     LaunchedEffect(vm) {
         vm.locateRequests.collect { request ->
+            if (!vm.consumeLocateRequest(request)) return@collect
             searchActive = false
             vm.locateFile(request.area, request.directoryPath, request.fileName)
             scope.launch { pagerState.animateScrollToPage(FILES_PAGE) }
@@ -1034,13 +1035,15 @@ private fun WorkspaceFilesPage(
         (if (state.loading) 1 else 0) +
         (if (state.error != null) 1 else 0)
 
-    LaunchedEffect(state.highlightedFileName, state.loading, filteredEntries) {
+    LaunchedEffect(state.highlightedFileName, state.loading, filteredEntries, headerCount) {
         val target = state.highlightedFileName ?: return@LaunchedEffect
         if (state.loading) return@LaunchedEffect
         val index = filteredEntries.indexOfFirst { it.name == target }
         if (index >= 0) {
             listState.animateScrollToItem(headerCount + index)
             delay(2_500L)
+            onClearHighlight()
+        } else {
             onClearHighlight()
         }
     }

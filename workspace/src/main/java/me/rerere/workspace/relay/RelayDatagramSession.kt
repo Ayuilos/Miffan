@@ -390,7 +390,7 @@ class RelayDatagramSession internal constructor(
 
         const val KEEPALIVE_INTERVAL_MILLIS = 15_000L
         const val DEFAULT_PROBE_TIMEOUT_MILLIS = 2_500L
-        const val DEFAULT_INITIAL_PUNCH_WAIT_MILLIS = 500L
+        const val DEFAULT_INITIAL_PUNCH_WAIT_MILLIS = 900L
         private const val PROBE_RETRY_MILLIS = 250L
         private const val SOCKET_BUFFER_BYTES = 1 shl 20
     }

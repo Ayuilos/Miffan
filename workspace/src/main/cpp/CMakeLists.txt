@@ -56,10 +56,15 @@ target_link_libraries(termux
         log)
 
 set(P2P_OPENSSL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../rdp/build/native/${ANDROID_ABI}")
+if(NOT EXISTS "${P2P_OPENSSL_DIR}/lib/libssl.a" OR NOT EXISTS "${P2P_OPENSSL_DIR}/lib/libcrypto.a")
+    message(FATAL_ERROR "Missing prebuilt OpenSSL archives in ${P2P_OPENSSL_DIR}/lib; build :rdp native deps first.")
+endif()
 add_library(p2pquic SHARED
         p2p_quic_jni.cpp)
+target_compile_features(p2pquic PRIVATE cxx_std_17)
 target_include_directories(p2pquic PRIVATE
         "${P2P_OPENSSL_DIR}/include")
+# Keep -O2 even in Debug builds: unoptimized (-O0) OpenSSL QUIC glue throttles Android Debug throughput to ~1 MB/s.
 target_compile_options(p2pquic PRIVATE -O2 -Wall -Wextra -Werror)
 target_link_options(p2pquic PRIVATE
         ${RIKKAHUB_PAGE_SIZE_LINK_OPTIONS}

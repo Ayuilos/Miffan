@@ -95,7 +95,10 @@ class RdpSession(
             close()
             throw checkNotNull(failure)
         }
-        synchronized(stateLock) { stateHandle = handle }
+        synchronized(stateLock) {
+            stateHandle = handle
+            if (paused) nativeSetPaused(handle, true)
+        }
         reader = Thread({ pump(handle) }, "RDP-stream-reader").also { it.start() }
         worker = Thread({
             try {

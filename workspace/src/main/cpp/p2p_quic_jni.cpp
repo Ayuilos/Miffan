@@ -661,6 +661,15 @@ struct QuicHandle {
             SSL_CTX_free(sslCtx);
             sslCtx = nullptr;
         }
+        int fdToClose = -1;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fdToClose = udpFd;
+            udpFd = -1;
+        }
+        if (fdToClose >= 0) {
+            close(fdToClose);
+        }
         markConnectionDead();
     }
 

@@ -99,7 +99,9 @@ internal class UdpBridge(
             if (t != null && t !== Thread.currentThread()) {
                 runCatching { t.join(joinTimeoutMillis) }
             }
-            closeFdOnce()
+            if (t == null || !t.isAlive) {
+                closeFdOnce()
+            }
         }
     }
 

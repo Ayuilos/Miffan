@@ -33,6 +33,7 @@ import java.io.OutputStream
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 enum class WorkspaceTransferKind {
     EXPORT,
@@ -88,12 +89,15 @@ sealed interface WorkspaceFileTransferEvent {
     data class Cancelled(override val transfer: WorkspaceFileTransfer) : WorkspaceFileTransferEvent
 }
 
+private val locateRequestIdCounter = AtomicLong(0L)
+
 data class WorkspaceLocateRequest(
     val workspaceId: String,
     val area: WorkspaceStorageArea,
     val directoryPath: String,
     val fileName: String? = null,
     val scopeId: String? = null,
+    val requestId: Long = locateRequestIdCounter.incrementAndGet(),
 )
 
 /**
@@ -118,14 +122,17 @@ class WorkspaceFileTransferManager(
     private val _events = MutableSharedFlow<WorkspaceFileTransferEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<WorkspaceFileTransferEvent> = _events.asSharedFlow()
 
-    private val _locateRequests = MutableSharedFlow<WorkspaceLocateRequest>(extraBufferCapacity = 8)
-    val locateRequests: SharedFlow<WorkspaceLocateRequest> = _locateRequests.asSharedFlow()
+    private val _pendingLocateRequest = MutableStateFlow<WorkspaceLocateRequest?>(null)
+    val pendingLocateRequest: StateFlow<WorkspaceLocateRequest?> = _pendingLocateRequest.asStateFlow()
 
     private val activeJobs = ConcurrentHashMap<String, Job>()
 
     fun requestLocate(request: WorkspaceLocateRequest) {
-        _locateRequests.tryEmit(request)
+        _pendingLocateRequest.value = request
     }
+
+    fun consumeLocateRequest(request: WorkspaceLocateRequest): Boolean =
+        _pendingLocateRequest.compareAndSet(request, null)
 
     fun exportToUri(
         workspaceId: String,

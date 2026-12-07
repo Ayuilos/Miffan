@@ -66,7 +66,14 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
             ws.send(bytes.toByteString(offset, len))
         override fun queueSize(): Long = ws.queueSize()
         // OkHttp's queue depth has no signal to wait on.
-        override fun awaitQueueBelow(limitBytes: Long, timeoutMillis: Long) = Thread.sleep(1)
+        override fun awaitQueueBelow(limitBytes: Long, timeoutMillis: Long) {
+            try {
+                Thread.sleep(1)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException("Relay send interrupted").apply { initCause(e) }
+            }
+        }
         override fun close(code: Int, reason: String?) {
             runCatching { ws.close(code, null) }
         }
@@ -744,7 +751,12 @@ internal class TokenBucket(kbps: Int, burstKb: Int) {
                 return
             }
             val waitMillis = ((n - tokens) / bytesPerSecond * 1000).toLong().coerceIn(1, 1000)
-            Thread.sleep(waitMillis)
+            try {
+                Thread.sleep(waitMillis)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException("Relay send rate-limit interrupted").apply { initCause(e) }
+            }
         }
     }
 }

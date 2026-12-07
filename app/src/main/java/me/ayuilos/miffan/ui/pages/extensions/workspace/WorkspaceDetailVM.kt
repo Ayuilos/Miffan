@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -71,9 +72,13 @@ class WorkspaceDetailVM(
         ?.filter { it.transfer.workspaceId == id }
         ?: emptyFlow()
 
-    val locateRequests: Flow<WorkspaceLocateRequest> = transferManager?.locateRequests
+    val locateRequests: Flow<WorkspaceLocateRequest> = transferManager?.pendingLocateRequest
+        ?.filterNotNull()
         ?.filter { it.workspaceId == id && it.scopeId == scopeId }
         ?: emptyFlow()
+
+    fun consumeLocateRequest(request: WorkspaceLocateRequest): Boolean =
+        transferManager?.consumeLocateRequest(request) ?: false
 
     private val _state = MutableStateFlow(WorkspaceDetailState(
         area = args.initialArea,

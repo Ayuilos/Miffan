@@ -732,7 +732,7 @@ export class Engine {
     win.add(now, bytes);
     const day = this.dayStr(now);
     if (day !== this.pendDay) {
-      void this.flush();
+      this.p.waitUntil(this.flush());
       this.pendDay = day;
     }
     const wasEmpty = pendingIsEmpty(this.pend);
@@ -772,7 +772,7 @@ export class Engine {
   private account(s: Sock, a: SessAtt, bytes: number, now: number, binary: boolean): void {
     const day = this.dayStr(now);
     if (day !== this.pendDay) {
-      void this.flush(); // counts so far belong to the previous day
+      this.p.waitUntil(this.flush()); // counts so far belong to the previous day
       this.pendDay = day;
     }
     const wasEmpty = pendingIsEmpty(this.pend);

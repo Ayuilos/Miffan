@@ -5,6 +5,7 @@ import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.URI
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
@@ -542,7 +543,12 @@ class CronetRelayStreamTransport(
                 while (!terminated && !localClosing && !finishOnce.get() && queuedByteCount.get() > limitBytes) {
                     val remainMs = (endNanos - System.nanoTime()) / 1_000_000L
                     if (remainMs <= 0L) break
-                    sendLock.wait(remainMs)
+                    try {
+                        sendLock.wait(remainMs)
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw InterruptedIOException("Cronet send interrupted").apply { initCause(e) }
+                    }
                 }
             }
         }

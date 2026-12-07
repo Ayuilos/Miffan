@@ -405,7 +405,7 @@ internal class RelayP2pPuncher(
             return addr is Inet4Address
         }
 
-        private fun isNumericIpLiteral(ip: String): Boolean {
+        internal fun isNumericIpLiteral(ip: String): Boolean {
             if (ip.isEmpty()) return false
             if (ip.contains(':')) {
                 return ip.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }

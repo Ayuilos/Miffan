@@ -2202,7 +2202,14 @@ class WorkspaceRepository(
                 val host = hostDao.getById(hostId)
                 val relay = host?.relay?.takeIf { it.enabled && it.hostId == relayRoute.hostId }
                 val liveP2p = if (host != null && relay != null) {
-                    ensureHostP2pTunnel(hostId, relay, relayRoute.socket.ready, waitMillis = 2_500L)
+                    val alreadyLive = relayAccess?.let { access ->
+                        p2pPool?.liveEntry(hostId, access.network.current())
+                    }
+                    when {
+                        alreadyLive != null -> alreadyLive
+                        expectedSizeBytes != null && expectedSizeBytes < P2P_EXPORT_WAIT_THRESHOLD_BYTES -> null
+                        else -> ensureHostP2pTunnel(hostId, relay, relayRoute.socket.ready, waitMillis = 2_500L)
+                    }
                 } else null
                 if (host != null && relay != null && liveP2p != null) {
                     val p2pSession = try {
@@ -2593,6 +2600,7 @@ class WorkspaceRepository(
         /** The remote files' own default import limit. */
         const val REMOTE_IMPORT_MAX_BYTES = 32L * 1024 * 1024
         internal const val RELAY_MEDIA_FILE_THRESHOLD_BYTES = 1024L * 1024L
+        internal const val P2P_EXPORT_WAIT_THRESHOLD_BYTES = 256L * 1024L
     }
 }
 

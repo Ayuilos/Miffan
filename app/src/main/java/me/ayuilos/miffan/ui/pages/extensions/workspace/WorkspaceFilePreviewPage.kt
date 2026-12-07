@@ -152,6 +152,11 @@ fun WorkspaceFilePreviewPage(
     var preview by remember(id, path) { mutableStateOf<WorkspacePreviewContent?>(null) }
     var loadError by remember(id, path) { mutableStateOf<String?>(null) }
     var menuExpanded by remember { mutableStateOf(false) }
+    var isRemoteWorkspace by remember(id) { mutableStateOf<Boolean?>(null) }
+
+    LaunchedEffect(id) {
+        isRemoteWorkspace = withContext(Dispatchers.IO) { repository.getById(id)?.isRemote == true }
+    }
 
     suspend fun cachedFile(): File = repository.exportArtifactToCache(context, artifact)
 
@@ -163,16 +168,27 @@ fun WorkspaceFilePreviewPage(
         contract = ActivityResultContracts.CreateDocument(artifact.mimeType),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val location = artifact.location()
-        transferManager.exportRootfsArtifactToUri(
-            workspaceId = artifact.workspaceId,
-            path = artifact.path,
-            fileName = artifact.name,
-            uri = uri,
-            scopeId = artifact.scopeId,
-            area = location.area,
-            directoryPath = artifact.parentDirectory(),
-        )
+        val knownSize = when (val current = preview) {
+            is WorkspacePreviewContent.File -> current.file.takeIf { it.isFile }?.length()
+            is WorkspacePreviewContent.DocumentText -> current.file.takeIf { it.isFile }?.length()
+            else -> null
+        }
+        scope.launch {
+            val isRemote = isRemoteWorkspace
+                ?: withContext(Dispatchers.IO) { repository.getById(id)?.isRemote == true }
+            val location = artifact.location()
+            transferManager.exportRootfsArtifactToUri(
+                workspaceId = artifact.workspaceId,
+                path = artifact.path,
+                fileName = artifact.name,
+                uri = uri,
+                scopeId = artifact.scopeId,
+                expectedSizeBytes = knownSize,
+                isRemote = isRemote,
+                area = location.area,
+                directoryPath = artifact.parentDirectory(),
+            )
+        }
     }
 
     LaunchedEffect(id, path, kind, scopeId) {
@@ -331,16 +347,34 @@ fun WorkspaceFilePreviewPage(
                     onCancel = transferManager::cancel,
                     onDismiss = transferManager::dismiss,
                     onOpenLocation = { transfer ->
-                        navController.navigate(
-                            Screen.WorkspaceDetail(
-                                id = transfer.workspaceId,
-                                area = transfer.area.name,
-                                path = transfer.directoryPath,
-                                openFiles = true,
-                                scopeId = transfer.scopeId,
-                                highlightFile = transfer.fileName,
-                            ),
-                        )
+                        val sameWorkspace = transfer.workspaceId == id && transfer.scopeId == scopeId
+                        if (sameWorkspace && navController.popTo {
+                                it is Screen.WorkspaceDetail &&
+                                    it.id == transfer.workspaceId &&
+                                    it.scopeId == transfer.scopeId
+                            }
+                        ) {
+                            transferManager.requestLocate(
+                                me.ayuilos.miffan.data.repository.WorkspaceLocateRequest(
+                                    workspaceId = transfer.workspaceId,
+                                    area = transfer.area,
+                                    directoryPath = transfer.directoryPath,
+                                    fileName = transfer.fileName,
+                                    scopeId = transfer.scopeId,
+                                ),
+                            )
+                        } else {
+                            navController.navigate(
+                                Screen.WorkspaceDetail(
+                                    id = transfer.workspaceId,
+                                    area = transfer.area.name,
+                                    path = transfer.directoryPath,
+                                    openFiles = true,
+                                    scopeId = transfer.scopeId,
+                                    highlightFile = transfer.fileName,
+                                ),
+                            )
+                        }
                     },
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 )

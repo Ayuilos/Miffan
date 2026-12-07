@@ -19,6 +19,9 @@ internal class SftpIdleGuard(
     private var finished = false
     private var timedOut = false
 
+    val isTimedOut: Boolean
+        get() = synchronized(lock) { timedOut }
+
     fun touch() = synchronized(lock) { lastProgress = System.nanoTime() }
 
     override fun init(op: Int, src: String?, dest: String?, max: Long) = touch()

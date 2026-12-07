@@ -3,6 +3,7 @@ package me.rerere.workspace
 import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.JSchHostKeyException
 import com.jcraft.jsch.JSchUnknownHostKeyException
+import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketException
@@ -146,6 +147,8 @@ suspend fun <A, T> raceRemoteAddresses(
         }
         if (fatal.isCompleted) throw fatal.getCompleted()
         val collected = failures.filterNotNull()
-        throw collected.firstOrNull { !it.isHostKeyFailure() } ?: collected.first()
+        throw collected.firstOrNull { !it.isHostKeyFailure() }
+            ?: collected.firstOrNull()
+            ?: IOException("All remote address attempts timed out or failed")
     }
 }

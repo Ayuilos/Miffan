@@ -189,4 +189,13 @@ class RemoteAddressFallbackTest {
         }.exceptionOrNull()
         assertSame(changed, onlyChanged)
     }
+
+    @Test fun raceThrowsIoExceptionInsteadOfNoSuchElementWhenAttemptsCancelInternally() = runBlocking {
+        val actual = runCatching {
+            raceRemoteAddresses(listOf("a", "b"), staggerMillis = 0L, close = { }) {
+                throw CancellationException("internal attempt cancel")
+            }
+        }.exceptionOrNull()
+        assertTrue("expected IOException, got $actual", actual is java.io.IOException)
+    }
 }

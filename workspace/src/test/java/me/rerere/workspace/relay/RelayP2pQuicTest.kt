@@ -439,6 +439,45 @@ class RelayP2pQuicTest {
         assertTrue(closeFired.get())
     }
 
+    @Test
+    fun isNumericIpLiteralRejectsHostnamesAndAcceptsIpLiterals() {
+        assertTrue(RelayP2pPuncher.isNumericIpLiteral("192.168.1.10"))
+        assertTrue(RelayP2pPuncher.isNumericIpLiteral("127.0.0.1"))
+        assertTrue(RelayP2pPuncher.isNumericIpLiteral("2001:db8::1"))
+        assertTrue(RelayP2pPuncher.isNumericIpLiteral("::1"))
+        assertFalse(RelayP2pPuncher.isNumericIpLiteral(""))
+        assertFalse(RelayP2pPuncher.isNumericIpLiteral("localhost"))
+        assertFalse(RelayP2pPuncher.isNumericIpLiteral("attacker.example.com"))
+        assertFalse(RelayP2pPuncher.isNumericIpLiteral("999.1.1.1"))
+    }
+
+    @Test
+    fun openP2pTunnelThrowsSocketTimeoutWhenDeadlineAlreadyExpired() {
+        val relayClient = RelayClient(baseClient = OkHttpClient())
+        val endpoint = RelayEndpoint("https://127.0.0.1:1", "secret")
+        val signer = TestQuicSigner()
+        val backend = FakeP2pQuicBackend(
+            localPort = 41111,
+            clientCertSha256 = ByteArray(32) { 1 },
+            expectedUdpToken = null,
+            hostPort = 54321,
+            keysProvider = { null },
+        )
+        try {
+            relayClient.openP2pTunnelInternal(
+                endpoint = endpoint,
+                hostId = "host-timeout",
+                signer = signer,
+                networkKey = "wifi",
+                timeoutMillis = 0L,
+                backendFactory = { backend },
+            )
+            fail("Expected SocketTimeoutException when deadline is already expired")
+        } catch (_: java.net.SocketTimeoutException) {
+            // expected
+        }
+    }
+
     private fun signEd25519(priv: Ed25519PrivateKeyParameters, message: String): ByteArray {
         val signer = Ed25519Signer()
         signer.init(true, priv)

@@ -854,7 +854,13 @@ class RemoteWorkspaceSession internal constructor(
                     headerRead += count
                 }
                 if (headerRead < 2 || magic[0] != 0x1f.toByte() || magic[1] != 0x8b.toByte()) {
+                    if (progress.isTimedOut) {
+                        throw RemoteFileTimeoutException()
+                    }
                     awaitChannelClosed(channel, maxWaitMillis = 2_000L)
+                    if (progress.isTimedOut) {
+                        throw RemoteFileTimeoutException()
+                    }
                     val code = channel.exitStatus
                     if (code == SYMLINK_EXIT_CODE) {
                         throw IllegalArgumentException("Refusing symbolic link in remote workspace path: $absolute")
@@ -890,6 +896,9 @@ class RemoteWorkspaceSession internal constructor(
                 }
                 buffered.flush()
                 awaitChannelClosed(channel, maxWaitMillis = 2_000L)
+                if (progress.isTimedOut) {
+                    throw RemoteFileTimeoutException()
+                }
                 val code = channel.exitStatus
                 when {
                     code == 0 -> {
@@ -949,7 +958,13 @@ class RemoteWorkspaceSession internal constructor(
                     headerRead += count
                 }
                 if (headerRead != marker.size || !header.contentEquals(marker)) {
+                    if (progress.isTimedOut) {
+                        throw RemoteFileTimeoutException()
+                    }
                     awaitChannelClosed(channel, maxWaitMillis = 2_000L)
+                    if (progress.isTimedOut) {
+                        throw RemoteFileTimeoutException()
+                    }
                     val code = channel.exitStatus
                     if (code == SYMLINK_EXIT_CODE) {
                         throw IllegalArgumentException("Refusing symbolic link in remote workspace path: $absolute")
@@ -982,6 +997,9 @@ class RemoteWorkspaceSession internal constructor(
                 }
                 buffered.flush()
                 awaitChannelClosed(channel, maxWaitMillis = 2_000L)
+                if (progress.isTimedOut) {
+                    throw RemoteFileTimeoutException()
+                }
                 val code = channel.exitStatus
                 when {
                     code == 0 -> {

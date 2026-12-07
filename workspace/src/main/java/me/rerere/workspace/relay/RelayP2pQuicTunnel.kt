@@ -319,7 +319,8 @@ internal fun RelayClient.openP2pTunnelInternal(
     var transferred = false
     try {
         if (cancelled.get()) throw java.io.InterruptedIOException("P2P negotiation cancelled")
-        val remainingOpenMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(1_000L)
+        val remainingOpenMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+        if (remainingOpenMs <= 0L) throw SocketTimeoutException("P2P negotiation timed out")
         val socket = open(
             endpoint = endpoint,
             hostId = hostId,
@@ -422,6 +423,7 @@ internal fun RelayClient.openP2pTunnelInternal(
                         for (cand in sig.cands.take(12)) {
                             if (cand.kind != "host") continue
                             val ip = cand.ip.trim().substringBefore('%')
+                            if (!RelayP2pPuncher.isNumericIpLiteral(ip)) continue
                             val addr = runCatching { InetAddress.getByName(ip) }.getOrNull() ?: continue
                             if (!RelayP2pPuncher.isAllowedCandidateAddress(addr, allowLoopback)) continue
                             val cleanHost = addr.hostAddress?.substringBefore('%') ?: continue
@@ -436,17 +438,22 @@ internal fun RelayClient.openP2pTunnelInternal(
                 }
             }
 
-            val punchBudgetMs = minOf(6_000L, ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(500L))
-            val punchResult = runPunchLoop(
-                backend = backend,
-                keys = keys,
-                allowLoopback = allowLoopback,
-                candLock = candLock,
-                remoteCands = remoteCands,
-                remoteCandKeys = remoteCandKeys,
-                candVersion = candVersion,
-                budgetMs = punchBudgetMs,
-            )
+            val remainingPunchMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+            val punchBudgetMs = minOf(6_000L, remainingPunchMs)
+            val punchResult = if (punchBudgetMs > 0L) {
+                runPunchLoop(
+                    backend = backend,
+                    keys = keys,
+                    allowLoopback = allowLoopback,
+                    candLock = candLock,
+                    remoteCands = remoteCands,
+                    remoteCandKeys = remoteCandKeys,
+                    candVersion = candVersion,
+                    budgetMs = punchBudgetMs,
+                )
+            } else {
+                null
+            }
 
             val sshList = synchronized(candLock) { discoveredSsh.toList() }
             if (punchResult == null) {
@@ -454,7 +461,11 @@ internal fun RelayClient.openP2pTunnelInternal(
             }
 
             // Step 4: Establish TLS 1.3 mTLS QUIC connection on the exact same UDP fd.
-            val quicTimeoutMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceIn(1_500L, 8_000L).toInt()
+            val remainingQuicMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+            if (remainingQuicMs < 200L) {
+                return P2pNegotiationResult(tunnel = null, discoveredSsh = sshList, ready = ready)
+            }
+            val quicTimeoutMs = minOf(8_000L, remainingQuicMs).toInt()
             val peerIp = punchResult.peer.address.hostAddress?.substringBefore('%')
                 ?: return P2pNegotiationResult(tunnel = null, discoveredSsh = sshList, ready = ready)
             val connected = backend.connectQuic(
@@ -509,7 +520,7 @@ private fun probeReflexViaBackend(
     val deadline = System.nanoTime() + timeoutMs * 1_000_000L
 
     while (System.nanoTime() < deadline) {
-        backend.sendDatagram(req, req.size, relayIp, relayPort)
+        if (!backend.sendDatagram(req, req.size, relayIp, relayPort)) return null
         val stepDeadline = minOf(deadline, System.nanoTime() + 250_000_000L)
         while (System.nanoTime() < stepDeadline) {
             val waitMs = ((stepDeadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L).toInt()

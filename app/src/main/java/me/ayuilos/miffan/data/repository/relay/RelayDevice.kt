@@ -21,14 +21,14 @@ import me.rerere.workspace.relay.RelayIds
  * Keystore, never exportable. Connectors allow a phone by the key's [RelayIds.deviceId].
  */
 class RelayDeviceKeyStore {
-    @Volatile private var cachedSigner: RelayDeviceSigner? = null
+    @Volatile private var cachedSigner: KeystoreRelaySigner? = null
 
     /** The key never changes once made, so Android Keystore is opened once, not on every connection. */
     fun signer(): RelayDeviceSigner = cachedSigner ?: synchronized(this) {
         cachedSigner ?: loadSigner().also { cachedSigner = it }
     }
 
-    private fun loadSigner(): RelayDeviceSigner {
+    private fun loadSigner(): KeystoreRelaySigner {
         val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
         if (!keyStore.containsAlias(ALIAS)) {
             KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, KEYSTORE).apply {
@@ -40,10 +40,24 @@ class RelayDeviceKeyStore {
         }
         val publicKey = keyStore.getCertificate(ALIAS).publicKey.encoded
         val privateKey = keyStore.getKey(ALIAS, null) as PrivateKey
-        return object : RelayDeviceSigner {
-            override val publicKeySpki: ByteArray = publicKey
-            override fun sign(data: ByteArray): ByteArray =
-                Signature.getInstance("SHA256withECDSA").apply { initSign(privateKey); update(data) }.sign()
+        return KeystoreRelaySigner(publicKey, privateKey)
+    }
+
+    private inner class KeystoreRelaySigner(
+        override val publicKeySpki: ByteArray,
+        private val privateKey: PrivateKey,
+    ) : RelayDeviceSigner {
+        fun signDirect(data: ByteArray): ByteArray =
+            Signature.getInstance("SHA256withECDSA").apply { initSign(privateKey); update(data) }.sign()
+
+        override fun sign(data: ByteArray): ByteArray = try {
+            signDirect(data)
+        } catch (_: Exception) {
+            val fresh = synchronized(this@RelayDeviceKeyStore) {
+                cachedSigner = null
+                loadSigner().also { cachedSigner = it }
+            }
+            fresh.signDirect(data)
         }
     }
 

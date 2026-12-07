@@ -51,6 +51,16 @@ class Navigator(private val backStack: MutableList<NavKey>) {
     fun popBackStack() {
         if (backStack.size > 1) backStack.removeLastOrNull()
     }
+
+    /** Pops screens above the latest entry matching [predicate]; returns false if none exists. */
+    fun popTo(predicate: (Screen) -> Boolean): Boolean {
+        val targetIndex = backStack.indexOfLast { it is Screen && predicate(it) }
+        if (targetIndex == -1) return false
+        repeat(backStack.size - 1 - targetIndex) {
+            backStack.removeLastOrNull()
+        }
+        return true
+    }
 }
 
 class NavigateOptionsBuilder {

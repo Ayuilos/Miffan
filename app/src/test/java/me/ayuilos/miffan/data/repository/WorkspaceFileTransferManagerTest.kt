@@ -502,4 +502,44 @@ class WorkspaceFileTransferManagerTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `pendingLocateRequest survives without active collector and is consumed once`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val context = mockk<Context>(relaxed = true)
+        val repository = mockk<WorkspaceRepository>()
+        val manager = WorkspaceFileTransferManager(
+            context = context,
+            repository = repository,
+            appScope = this,
+            ioDispatcher = dispatcher,
+            mainDispatcher = dispatcher,
+            openUriOutput = { ByteArrayOutputStream() },
+            deleteUri = {},
+            startService = {},
+            notifyResult = {},
+        )
+
+        val first = WorkspaceLocateRequest(
+            workspaceId = "ws-1",
+            area = WorkspaceStorageArea.FILES,
+            directoryPath = "build",
+            fileName = "app.apk",
+        )
+        manager.requestLocate(first)
+        assertEquals(first, manager.pendingLocateRequest.value)
+        assertTrue(manager.consumeLocateRequest(first))
+        assertEquals(null, manager.pendingLocateRequest.value)
+        assertEquals(false, manager.consumeLocateRequest(first))
+
+        val second = WorkspaceLocateRequest(
+            workspaceId = "ws-1",
+            area = WorkspaceStorageArea.FILES,
+            directoryPath = "build",
+            fileName = "app.apk",
+        )
+        assertTrue(first.requestId != second.requestId)
+        manager.requestLocate(second)
+        assertEquals(second, manager.pendingLocateRequest.value)
+    }
 }

@@ -1205,6 +1205,7 @@ class RemoteScreenVM(
         connectJob = null
         connection?.close()
         connection = null
+        jpegTiles.trim()
         buttons = 0
     }
 
@@ -1292,6 +1293,11 @@ private class JpegTileDecoder {
             reusable = null
         }
         return result
+    }
+
+    @Synchronized fun trim() {
+        reusable?.recycle()
+        reusable = null
     }
 
     @Synchronized fun release() {

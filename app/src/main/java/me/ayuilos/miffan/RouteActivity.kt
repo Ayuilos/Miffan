@@ -314,7 +314,11 @@ class RouteActivity : ComponentActivity() {
                     ),
                 )
             } else {
-                navStack?.remove(workspaceDest)
+                navStack?.removeAll {
+                    it is Screen.WorkspaceDetail &&
+                        it.id == workspaceDest.id &&
+                        it.scopeId == workspaceDest.scopeId
+                }
                 navStack?.add(workspaceDest)
             }
             return
