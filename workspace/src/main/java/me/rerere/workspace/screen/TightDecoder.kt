@@ -22,6 +22,8 @@ internal class TightDecoder(private val jpeg: RfbJpegDecoder?, private val forma
     private var compressed = ByteArray(1 shl 16)
     private var data = ByteArray(1 shl 18)
     private val palette = IntArray(256)
+    private var gradPrev = IntArray(0)
+    private var gradCur = IntArray(0)
 
     var decodeNanos = 0L
         private set
@@ -95,11 +97,21 @@ internal class TightDecoder(private val jpeg: RfbJpegDecoder?, private val forma
         when (filter) {
             FILTER_COPY -> {
                 var p = 0
-                for (dy in 0 until h) {
-                    var o = (y + dy) * stride + x
-                    repeat(w) {
-                        pixels[o++] = format.readTightCompact(data, p)
-                        p += tpixelBytes
+                when (format) {
+                    RfbPixelFormat.RGB888 -> for (dy in 0 until h) {
+                        var o = (y + dy) * stride + x
+                        for (dx in 0 until w) {
+                            pixels[o++] = 0xFF shl 24 or ((data[p].toInt() and 0xFF) shl 16) or
+                                ((data[p + 1].toInt() and 0xFF) shl 8) or (data[p + 2].toInt() and 0xFF)
+                            p += 3
+                        }
+                    }
+                    RfbPixelFormat.RGB565 -> for (dy in 0 until h) {
+                        var o = (y + dy) * stride + x
+                        for (dx in 0 until w) {
+                            pixels[o++] = RGB565_TO_ARGB[(data[p].toInt() and 0xFF) or ((data[p + 1].toInt() and 0xFF) shl 8)]
+                            p += 2
+                        }
                     }
                 }
             }
@@ -117,41 +129,48 @@ internal class TightDecoder(private val jpeg: RfbJpegDecoder?, private val forma
             }
             FILTER_GRADIENT -> {
                 // Prediction runs per colour component in the format's own ranges.
-                val max = intArrayOf(
-                    if (format == RfbPixelFormat.RGB888) 255 else format.redMax,
-                    if (format == RfbPixelFormat.RGB888) 255 else format.greenMax,
-                    if (format == RfbPixelFormat.RGB888) 255 else format.blueMax,
-                )
-                val prev = IntArray(w * 3)
-                val cur = IntArray(w * 3)
-                val diff = IntArray(3)
+                val maxR = format.redMax
+                val maxG = format.greenMax
+                val maxB = format.blueMax
+                val rgb888 = format == RfbPixelFormat.RGB888
+                val n3 = w * 3
+                if (gradPrev.size < n3) { gradPrev = IntArray(n3); gradCur = IntArray(n3) }
+                var prev = gradPrev
+                var cur = gradCur
+                java.util.Arrays.fill(prev, 0, n3, 0)
                 var p = 0
                 for (dy in 0 until h) {
                     var o = (y + dy) * stride + x
+                    var leftR = 0; var leftG = 0; var leftB = 0
+                    var upLeftR = 0; var upLeftG = 0; var upLeftB = 0
                     for (dx in 0 until w) {
-                        if (format == RfbPixelFormat.RGB888) {
-                            diff[0] = data[p].toInt() and 0xFF
-                            diff[1] = data[p + 1].toInt() and 0xFF
-                            diff[2] = data[p + 2].toInt() and 0xFF
+                        val i = dx * 3
+                        val dR: Int; val dG: Int; val dB: Int
+                        if (rgb888) {
+                            dR = data[p].toInt() and 0xFF
+                            dG = data[p + 1].toInt() and 0xFF
+                            dB = data[p + 2].toInt() and 0xFF
                         } else {
                             val value = format.readPixel(data, p)
-                            diff[0] = format.red(value)
-                            diff[1] = format.green(value)
-                            diff[2] = format.blue(value)
+                            dR = format.red(value); dG = format.green(value); dB = format.blue(value)
                         }
                         p += tpixelBytes
-                        for (c in 0 until 3) {
-                            val left = if (dx > 0) cur[(dx - 1) * 3 + c] else 0
-                            val up = prev[dx * 3 + c]
-                            val upLeft = if (dx > 0) prev[(dx - 1) * 3 + c] else 0
-                            val predicted = (left + up - upLeft).coerceIn(0, max[c])
-                            cur[dx * 3 + c] = (predicted + diff[c]) and max[c]
-                        }
-                        pixels[o++] = if (format == RfbPixelFormat.RGB888) {
-                            0xFF shl 24 or (cur[dx * 3] shl 16) or (cur[dx * 3 + 1] shl 8) or cur[dx * 3 + 2]
-                        } else format.argb(cur[dx * 3], cur[dx * 3 + 1], cur[dx * 3 + 2])
+                        val upR = prev[i]; val upG = prev[i + 1]; val upB = prev[i + 2]
+                        var pr = leftR + upR - upLeftR
+                        pr = if (pr < 0) 0 else if (pr > maxR) maxR else pr
+                        var pg = leftG + upG - upLeftG
+                        pg = if (pg < 0) 0 else if (pg > maxG) maxG else pg
+                        var pb = leftB + upB - upLeftB
+                        pb = if (pb < 0) 0 else if (pb > maxB) maxB else pb
+                        val r = (pr + dR) and maxR
+                        val g = (pg + dG) and maxG
+                        val b = (pb + dB) and maxB
+                        cur[i] = r; cur[i + 1] = g; cur[i + 2] = b
+                        upLeftR = upR; upLeftG = upG; upLeftB = upB
+                        leftR = r; leftG = g; leftB = b
+                        pixels[o++] = if (rgb888) 0xFF shl 24 or (r shl 16) or (g shl 8) or b else format.argb(r, g, b)
                     }
-                    cur.copyInto(prev)
+                    val t = prev; prev = cur; cur = t
                 }
             }
         }

@@ -162,8 +162,12 @@ class RfbClient(
         val name = String(ByteArray(input.readInt()).also(input::readFully), StandardCharsets.UTF_8)
         framebuffer = Framebuffer(width, height)
 
-        setPixelFormat()
-        setEncodings(preferredEncodings)
+        // One write for both, so the server gets them in a single packet.
+        synchronized(output) {
+            writePixelFormat()
+            writeEncodings(preferredEncodings)
+            output.flush()
+        }
         return RfbServerInfo(serverVersion.trim(), offered, chosen, width, height, name)
     }
 
@@ -270,17 +274,30 @@ class RfbClient(
         return RfbEvent.FramebufferUpdated(rects, encodings, resized, cursor, hasTightJpeg)
     }
 
+    private var rawRow = ByteArray(0)
+
     private fun readRaw(x: Int, y: Int, w: Int, h: Int) {
         val bpp = pixelFormat.bytesPerPixel
-        val row = ByteArray(w * bpp)
+        val size = w * bpp
+        if (rawRow.size < size) rawRow = ByteArray(size)
+        val row = rawRow
         val fb = framebuffer
+        val pixels = fb.pixels
         for (dy in 0 until h) {
-            input.readFully(row)
+            input.readFully(row, 0, size)
             var offset = (y + dy) * fb.width + x
             var i = 0
-            while (i < row.size) {
-                fb.pixels[offset++] = pixelFormat.toArgb(pixelFormat.readPixel(row, i))
-                i += bpp
+            if (pixelFormat == RfbPixelFormat.RGB888) {
+                while (i < size) {
+                    pixels[offset++] = 0xFF shl 24 or ((row[i + 2].toInt() and 0xFF) shl 16) or
+                        ((row[i + 1].toInt() and 0xFF) shl 8) or (row[i].toInt() and 0xFF)
+                    i += 4
+                }
+            } else {
+                while (i < size) {
+                    pixels[offset++] = RGB565_TO_ARGB[(row[i].toInt() and 0xFF) or ((row[i + 1].toInt() and 0xFF) shl 8)]
+                    i += 2
+                }
             }
         }
     }
@@ -301,9 +318,15 @@ class RfbClient(
 
     private fun copyRect(sx: Int, sy: Int, x: Int, y: Int, w: Int, h: Int) {
         val fb = framebuffer
-        val copy = IntArray(w * h)
-        for (dy in 0 until h) System.arraycopy(fb.pixels, (sy + dy) * fb.width + sx, copy, dy * w, w)
-        for (dy in 0 until h) System.arraycopy(copy, dy * w, fb.pixels, (y + dy) * fb.width + x, w)
+        val pixels = fb.pixels
+        val stride = fb.width
+        // Rows go in the direction that never overwrites a source row still to be read; a copy within
+        // one row is safe because System.arraycopy handles overlap.
+        if (y <= sy) {
+            for (dy in 0 until h) System.arraycopy(pixels, (sy + dy) * stride + sx, pixels, (y + dy) * stride + x, w)
+        } else {
+            for (dy in h - 1 downTo 0) System.arraycopy(pixels, (sy + dy) * stride + sx, pixels, (y + dy) * stride + x, w)
+        }
     }
 
     private fun chooseSecurity(offered: List<Int>): Int {
@@ -317,7 +340,7 @@ class RfbClient(
         }
     }
 
-    private fun setPixelFormat() = synchronized(output) {
+    private fun writePixelFormat() {
         output.writeByte(0)
         output.write(ByteArray(3))
         output.writeByte(pixelFormat.bitsPerPixel)
@@ -331,15 +354,13 @@ class RfbClient(
         output.writeByte(pixelFormat.greenShift)
         output.writeByte(pixelFormat.blueShift)
         output.write(ByteArray(3))
-        output.flush()
     }
 
-    private fun setEncodings(encodings: IntArray) = synchronized(output) {
+    private fun writeEncodings(encodings: IntArray) {
         output.writeByte(2)
         output.writeByte(0)
         output.writeShort(encodings.size)
         encodings.forEach(output::writeInt)
-        output.flush()
     }
 
     private fun readReason(): String =

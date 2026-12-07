@@ -715,6 +715,11 @@ class RemoteScreenRepository(
             val earlyMedia = if (relayed && !tryRelayedStream) EarlyOpen(callerJob) {
                 openRelayMedia(host.id, ssh)
             } else null
+            // The UDP media session of a relayed stream is opened while the computer is probed below,
+            // not after it (each step costs round trips through the relay). Closed again if unused.
+            val earlyDgram = if (tryRelayedStream) EarlyOpen(callerJob) {
+                workspaces.openRelayDatagramSession(host.id, ssh) ?: throw RelayException("host_offline")
+            } else null
             suspend fun takeRelayMedia(): RemoteWorkspaceSession =
                 earlyMedia?.take() ?: openRelayMedia(host.id, ssh)
             try {
@@ -766,7 +771,7 @@ class RemoteScreenRepository(
                                 row = host,
                                 probe = probe,
                                 openDatagram = {
-                                    workspaces.openRelayDatagramSession(host.id, ssh)
+                                    earlyDgram?.take() ?: workspaces.openRelayDatagramSession(host.id, ssh)
                                         ?: throw RelayException("host_offline")
                                 },
                                 writeClipboard = { text -> if (clipboard?.write(text) != true) writeStreamClipboard(ssh, text) },
@@ -919,6 +924,7 @@ class RemoteScreenRepository(
             } catch (error: Throwable) { media?.close(); throw error }
             } finally {
                 earlyMedia?.close() // no-op once taken
+                earlyDgram?.close()
             }
         }
         return try {

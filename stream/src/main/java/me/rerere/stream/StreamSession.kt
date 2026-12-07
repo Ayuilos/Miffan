@@ -21,7 +21,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class StreamSession(private val host: StreamHost, private val app: StreamApp, private val udpAddress: String,
     private val config: StreamConfig, surface: Surface, audioContext: Context? = null,
-    udpTransport: StreamUdpTransport? = null) : Closeable {
+    udpTransport: StreamUdpTransport? = null,
+    /** What the caller's preflight just fetched; the first attempt starts from it instead of asking again. */
+    private val initialServerInfo: StreamServerInfo? = null) : Closeable {
     private val mutableState = MutableStateFlow<StreamState>(StreamState.Connecting)
     val state: StateFlow<StreamState> = mutableState.asStateFlow()
     private val mutableStats = MutableStateFlow(StreamStats())
@@ -29,7 +31,11 @@ class StreamSession(private val host: StreamHost, private val app: StreamApp, pr
     private val received = AtomicLong()
     /** Video + audio UDP payloads including RTP/encryption/FEC; excludes IP/UDP headers and TCP. */
     val bytesReceived: Long get() = received.get()
-    val audio: StreamAudioControl? = audioContext?.let { StreamAudioControl(it.applicationContext) { change -> mutableStats.update(change) } }
+    val audio: StreamAudioControl? = audioContext?.let { StreamAudioControl(it.applicationContext,
+        { change -> mutableStats.update(change) }, onEnabledChange = { on ->
+            // Native code drops the audio packets while nobody plays them, without a call into Java.
+            if (nativeActive) StreamNative.setAudioEnabled(on)
+        }) }
     private val started = AtomicBoolean()
     private val closed = AtomicBoolean()
     private val finished = CountDownLatch(1)
@@ -52,6 +58,13 @@ class StreamSession(private val host: StreamHost, private val app: StreamApp, pr
     private var bytes = 0L
     private var meanTotal = 0.0
     private var previousFrame = -1
+    // Frame counters live here and reach [stats] once per [publish], not with a StateFlow update per frame.
+    private var receivedFrames = 0L
+    private var renderedFrames = 0L
+    private var droppedFrames = 0L
+    private var decodeMaxMs = 0.0
+    @Volatile private var hasReceivedFrame = false
+    @Volatile private var hasRenderedFrame = false
     @Volatile private var nativeActive = false
     @Volatile private var nativeEstablished = false
     @Volatile private var connectionDeadline = Long.MAX_VALUE
@@ -78,7 +91,7 @@ class StreamSession(private val host: StreamHost, private val app: StreamApp, pr
             while (finished.count > 0) {
                 if (!closed.get() && mutableState.value !is StreamState.Streaming && System.nanoTime() >= connectionDeadline && failure == null) {
                     failure = StreamState.Failed(when {
-                        decoderConfiguring || stats.value.receivedFrames > 0 -> StreamFailureReason.DECODER
+                        decoderConfiguring || hasReceivedFrame -> StreamFailureReason.DECODER
                         stage >= 8 -> StreamFailureReason.UDP_UNREACHABLE
                         else -> StreamFailureReason.TCP_RTSP
                     }, stage, -202)
@@ -96,10 +109,11 @@ class StreamSession(private val host: StreamHost, private val app: StreamApp, pr
             mutableStats.update { it.copy(retryAfterMillis = 0) }
             connectionDeadline = System.nanoTime() + config.connectTimeoutMillis * 1_000_000
             var codecs = config.codecs
+            var prefetchedInfo = initialServerInfo
             while (!closed.get() && failure == null) {
                 stage = 0; launchCompletedAt = 0; controlReady = false; nativeEstablished = false; decoderFailure = false; stop = CountDownLatch(1); decoder = StreamDecoder(this)
-                val info = StreamProtocol.server(host.request("serverinfo", bridge = bridge,
-                    timeout = remaining(connectionDeadline)))
+                val info = prefetchedInfo?.also { prefetchedInfo = null }
+                    ?: StreamProtocol.server(host.request("serverinfo", bridge = bridge, timeout = remaining(connectionDeadline)))
                 if (!info.paired) throw StreamException(StreamFailureReason.HOST_REJECTED)
                 val random = SecureRandom(); val key = ByteArray(16).also(random::nextBytes)
                 val iv = ByteArray(16); random.nextBytes(iv); iv.fill(0, 4)
@@ -120,6 +134,7 @@ class StreamSession(private val host: StreamHost, private val app: StreamApp, pr
                 if (!url.startsWith("rtspenc://")) throw StreamException(StreamFailureReason.ENCRYPTION_REQUIRED)
                 if (closed.get() || failure != null) break
                 nativeActive = true
+                StreamNative.setAudioEnabled(audio?.enabled?.value == true)
                 val result = try {
                     StreamNative.run(this, udpAddress, info.version, info.gfeVersion, info.codecModeSupport, url,
                         config.width, config.height, config.fps, config.bitrateKbps,
@@ -166,15 +181,18 @@ class StreamSession(private val host: StreamHost, private val app: StreamApp, pr
         if (!ok) decoderFailure = true
         return ok
     }
-    private fun submitFrame(data: ByteArray, pts: Long, frameNumber: Int, idr: Boolean): Boolean {
+    // JNI callback: the frame is [length] bytes at the start of a direct buffer that native code reuses.
+    private fun submitFrameBuffer(data: java.nio.ByteBuffer, length: Int, pts: Long, frameNumber: Int, idr: Boolean): Boolean {
         synchronized(metrics) {
             if (firstFrameTime == 0L) firstFrameTime = System.nanoTime()
-            bytes += data.size
+            bytes += length
             val lost = if (previousFrame >= 0) (frameNumber - previousFrame - 1).coerceAtLeast(0) else 0
             previousFrame = frameNumber
-            mutableStats.update { it.copy(receivedFrames = it.receivedFrames + 1, droppedFrames = it.droppedFrames + lost) }
+            receivedFrames++
+            droppedFrames += lost
+            hasReceivedFrame = true
         }
-        return decoder?.frame(data, pts, idr) ?: false
+        return decoder?.frame(data, length, pts, idr) ?: false
     }
     private fun nativeEvent(kind: Int, newStage: Int, code: Int) {
         when (kind) {
@@ -185,7 +203,7 @@ class StreamSession(private val host: StreamHost, private val app: StreamApp, pr
             1 -> if (!decoderFailure && failure == null && !closed.get()) failure = streamFailure(newStage, code)
             2 -> {
                 nativeEstablished = true
-                if (stats.value.renderedFrames > 0 && !closed.get() && failure == null) mutableState.value = StreamState.Streaming
+                if (hasRenderedFrame && !closed.get() && failure == null) mutableState.value = StreamState.Streaming
             }
             3 -> { if (!closed.get() && failure == null && !decoderFailure) failure = streamFailure(stage, code); stop.countDown() }
         }
@@ -203,8 +221,10 @@ class StreamSession(private val host: StreamHost, private val app: StreamApp, pr
             val elapsed = if (firstFrameTime == 0L) 0.0 else (System.nanoTime() - firstFrameTime) / 1e9
             mutableStats.update { it.copy(videoEncrypted = n[0] != 0L, audioEncrypted = n[1] != 0L, controlEncrypted = n[2] != 0L,
                 rttMs = n[3].takeIf { v -> v >= 0 }?.toInt(), audioPackets = n[4], fecFailureEvents = n[5], idrRequestsSent = n[6],
-                receivedFps = if (elapsed > 0) it.receivedFrames / elapsed else 0.0,
-                renderedFps = if (elapsed > 0) it.renderedFrames / elapsed else 0.0,
+                receivedFrames = receivedFrames, renderedFrames = renderedFrames, droppedFrames = droppedFrames,
+                decodeMeanMs = if (renderedFrames > 0) meanTotal / renderedFrames else 0.0, decodeMaxMs = decodeMaxMs,
+                receivedFps = if (elapsed > 0) receivedFrames / elapsed else 0.0,
+                renderedFps = if (elapsed > 0) renderedFrames / elapsed else 0.0,
                 bitrateKbps = if (elapsed > 0) bytes * 8 / elapsed / 1000 else 0.0) }
         }
     }
@@ -214,14 +234,20 @@ class StreamSession(private val host: StreamHost, private val app: StreamApp, pr
     internal fun rendered(ms: Double) {
         synchronized(metrics) {
             meanTotal += ms
-            mutableStats.update { it.copy(renderedFrames = it.renderedFrames + 1,
-                decodeMeanMs = meanTotal / (it.renderedFrames + 1), decodeMaxMs = maxOf(it.decodeMaxMs, ms)) }
+            renderedFrames++
+            decodeMaxMs = maxOf(decodeMaxMs, ms)
+            hasRenderedFrame = true
         }
         if (nativeEstablished && !closed.get() && failure == null) mutableState.value = StreamState.Streaming
     }
-    internal fun dropped() { mutableStats.update { it.copy(droppedFrames = it.droppedFrames + 1) } }
+    internal fun dropped() { synchronized(metrics) { droppedFrames++ } }
     internal fun decoderFailed() { decoderFailure = true; stop.countDown(); interruptOwned() }
-    private fun resetMetrics() = synchronized(metrics) { firstFrameTime = 0; bytes = 0; meanTotal = 0.0; previousFrame = -1; mutableStats.value = StreamStats() }
+    private fun resetMetrics() = synchronized(metrics) {
+        firstFrameTime = 0; bytes = 0; meanTotal = 0.0; previousFrame = -1
+        receivedFrames = 0; renderedFrames = 0; droppedFrames = 0; decodeMaxMs = 0.0
+        hasReceivedFrame = false; hasRenderedFrame = false
+        mutableStats.value = StreamStats()
+    }
     private fun send(kind: Int, a: Int, b: Int = 0, c: Int = 0, d: Int = 0) {
         synchronized(processLock) { if (active === this && nativeActive) StreamNative.input(kind, a, b, c, d) }
     }

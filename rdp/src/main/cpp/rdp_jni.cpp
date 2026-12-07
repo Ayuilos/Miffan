@@ -6,6 +6,9 @@
 #include <vector>
 #include <algorithm>
 #include <dlfcn.h>
+#include <atomic>
+#include <condition_variable>
+#include <chrono>
 #include <mutex>
 #include <android/log.h>
 extern "C" JavaVM* jniVm;
@@ -37,12 +40,30 @@ extern "C" JavaVM* jniVm;
 #include "frame_ack.h"
 #include "bitmap_copy.h"
 
+// What the Kotlin session and the native session share, without a trip through JNI: the bytes received from
+// the computer (a ring the Kotlin reader fills and FreeRDP reads), and flags telling the loop what to do.
+// Created by Kotlin before the session runs and destroyed by it after the reader and the session have ended.
+struct NativeState {
+    std::mutex ringMutex;
+    std::condition_variable ringNotEmpty, ringNotFull;
+    std::vector<uint8_t> ring = std::vector<uint8_t>(1024 * 1024);
+    size_t head = 0, count = 0;
+    bool eof = false;
+    std::atomic<bool> closed{false}, paused{false}, hasCommand{false}, hasClipboard{false};
+    HANDLE event = nullptr;
+};
 struct Session {
     rdpContext base;
     JNIEnv* env;
     jobject owner;
+    NativeState* state;
     HANDLE event;
-    jmethodID read, write, wait, closed, paused, command, certificate, size, pixels, frame, cursor, encoding, failure, stats, takeClipboard, clipboardReceived, clipboardFailure;
+    jbyteArray writeScratch;
+    jsize writeScratchCapacity;
+    UINT32 lastCodecId;
+    std::string* lastDecoder;
+    uint64_t lastStatsNs;
+    jmethodID write, command, certificate, size, pixels, frame, cursor, encoding, failure, stats, takeClipboard, clipboardReceived, clipboardFailure;
     pcRdpgfxSurfaceCommand surfaceCommand;
     pcRdpgfxEndFrame endFrame;
     pSendChannelData sendChannelData;
@@ -50,7 +71,7 @@ struct Session {
     Clipboard* clipboard;
     Performance* perf;
     jmethodID acquireBitmap, releaseBitmap;
-    jmethodID wakeReady, workAvailable, eventDriven, ackBeforeSink;
+    jmethodID eventDriven, ackBeforeSink;
     bool earlyAck, deferSink, pendingSink;
     jmethodID preferredDecoder, decoderOptions, decoderConfiguration, decoderFailure, performance;
     bool callbackFailed;
@@ -100,9 +121,7 @@ static bool exception(Session* s) {
     return true;
 }
 static bool stopped(Session* s) {
-    if (s->callbackFailed || exception(s)) return true;
-    auto result = s->env->CallBooleanMethod(s->owner, s->closed);
-    return exception(s) || result;
+    return s->callbackFailed || s->state->closed.load(std::memory_order_relaxed) || exception(s);
 }
 extern "C" BOOL miffan_rdp_decode_cancelled(void) {
     return active && stopped(active);
@@ -274,27 +293,41 @@ extern "C" BOOL __wrap_yuv444_context_decode(YUV_CONTEXT* c, BYTE type, const BY
 static int readLayer(void* context, void* data, int bytes) {
     auto* s = static_cast<Session*>(context);
     if (stopped(s)) { errno = EIO; return -1; }
-    auto array = s->env->NewByteArray(bytes);
-    if (!array) { exception(s); errno = ENOMEM; return -1; }
-    int result = s->env->CallIntMethod(s->owner, s->read, array);
-    if (exception(s)) result = -1;
-    if (result > 0) {
-        s->env->GetByteArrayRegion(array, 0, result, static_cast<jbyte*>(data));
-        ++s->perf->transportCalls; s->perf->transportBytes += result;
+    auto* st = s->state;
+    size_t n = 0;
+    {
+        std::unique_lock<std::mutex> lock(st->ringMutex);
+        if (st->count == 0) {
+            if (st->eof) return 0; // orderly EOF
+            errno = EAGAIN; return -1;
+        }
+        n = std::min<size_t>(st->count, static_cast<size_t>(bytes));
+        const size_t first = std::min(n, st->ring.size() - st->head);
+        memcpy(data, st->ring.data() + st->head, first);
+        if (first < n) memcpy(static_cast<uint8_t*>(data) + first, st->ring.data(), n - first);
+        st->head = (st->head + n) % st->ring.size();
+        st->count -= n;
+        st->ringNotFull.notify_all();
     }
-    s->env->DeleteLocalRef(array);
-    if (result == 0) { errno = EAGAIN; return -1; }
-    if (result < 0) return 0; // orderly EOF
-    return result;
+    ++s->perf->transportCalls; s->perf->transportBytes += n;
+    return static_cast<int>(n);
 }
 static int writeLayer(void* context, const void* data, int bytes) {
     auto* s = static_cast<Session*>(context);
     if (stopped(s)) { errno = EIO; return -1; }
-    auto array = s->env->NewByteArray(bytes);
-    if (!array) { exception(s); errno = ENOMEM; return -1; }
-    s->env->SetByteArrayRegion(array, 0, bytes, static_cast<const jbyte*>(data));
-    bool result = s->env->CallBooleanMethod(s->owner, s->write, array);
-    s->env->DeleteLocalRef(array);
+    // One array, kept between writes, instead of a new one for each.
+    if (!s->writeScratch || bytes > s->writeScratchCapacity) {
+        jsize capacity = std::max<jsize>(bytes, std::max<jsize>(16 * 1024, s->writeScratchCapacity * 2));
+        auto local = s->env->NewByteArray(capacity);
+        if (!local) { exception(s); errno = ENOMEM; return -1; }
+        auto global = static_cast<jbyteArray>(s->env->NewGlobalRef(local));
+        s->env->DeleteLocalRef(local);
+        if (!global) { errno = ENOMEM; return -1; }
+        if (s->writeScratch) s->env->DeleteGlobalRef(s->writeScratch);
+        s->writeScratch = global; s->writeScratchCapacity = capacity;
+    }
+    s->env->SetByteArrayRegion(s->writeScratch, 0, bytes, static_cast<const jbyte*>(data));
+    bool result = s->env->CallBooleanMethod(s->owner, s->write, s->writeScratch, static_cast<jint>(bytes));
     if (exception(s) || !result) { errno = EIO; return -1; }
     return bytes;
 }
@@ -303,8 +336,15 @@ static BOOL waitLayer(void* context, BOOL writing, DWORD timeout) {
     auto* s = static_cast<Session*>(context);
     if (stopped(s)) return FALSE;
     if (writing) return TRUE;
-    bool result = s->env->CallBooleanMethod(s->owner, s->wait, static_cast<jint>(std::min<DWORD>(timeout, 50)));
-    return !exception(s) && result;
+    auto* st = s->state;
+    bool ready;
+    {
+        std::unique_lock<std::mutex> lock(st->ringMutex);
+        auto wake = [&] { return st->count > 0 || st->eof || st->closed.load(); };
+        st->ringNotEmpty.wait_for(lock, std::chrono::milliseconds(std::min<DWORD>(std::max<DWORD>(timeout, 1), 50)), wake);
+        ready = wake();
+    }
+    return !exception(s) && ready;
 }
 static HANDLE eventLayer(void* context) { return static_cast<Session*>(context)->event; }
 static rdpTransportLayer* connectLayer(rdpTransport* transport, const char*, int, DWORD) {
@@ -406,8 +446,7 @@ static BOOL endPaint(rdpContext* c) {
     auto sinkStart = perfNow();
     auto* gdi = c->gdi;
     auto* window = gdi->primary->hdc->hwnd;
-    bool paused = s->env->CallBooleanMethod(s->owner, s->paused);
-    if (exception(s)) return FALSE;
+    bool paused = s->state->paused.load(std::memory_order_relaxed);
     bool painted = false;
     int direct = !paused && window->ninvalid > 0 ? paintBitmap(s, gdi, &painted) : 0;
     if (direct < 0) return FALSE;
@@ -465,6 +504,11 @@ static BOOL pointerDefault(rdpContext* c) {
 }
 static BOOL pointerPosition(rdpContext*,UINT32,UINT32) { return TRUE; }
 static bool publishEncoding(Session* s, const RDPGFX_SURFACE_COMMAND* cmd) {
+    const bool avcCodec = cmd->codecId == RDPGFX_CODECID_AVC420 || cmd->codecId == RDPGFX_CODECID_AVC444 || cmd->codecId == RDPGFX_CODECID_AVC444v2;
+    // The same codec and decoder as the last time need not be told again (this runs twice per command).
+    const std::string& decoderNow = avcCodec ? *s->decoder : std::string();
+    if (s->lastCodecId == cmd->codecId && *s->lastDecoder == decoderNow) return true;
+    s->lastCodecId = cmd->codecId; *s->lastDecoder = decoderNow;
     const char* encoding = "Unknown";
     switch (cmd->codecId) {
         case RDPGFX_CODECID_AVC420: encoding="AVC420"; break;
@@ -528,8 +572,11 @@ extern "C" UINT miffan_rdp_frame_completed(void) {
 }
 static bool clipboardEvents(Session* s) {
     auto* clip = s->clipboard;
-    auto text = static_cast<jstring>(s->env->CallObjectMethod(s->owner, s->takeClipboard));
-    if (exception(s)) return false;
+    jstring text = nullptr;
+    if (s->state->hasClipboard.exchange(false, std::memory_order_acq_rel)) {
+        text = static_cast<jstring>(s->env->CallObjectMethod(s->owner, s->takeClipboard));
+        if (exception(s)) return false;
+    }
     if (text) {
         const jchar* chars = s->env->GetStringChars(text, nullptr);
         if (!chars) { exception(s); s->env->DeleteLocalRef(text); return false; }
@@ -654,6 +701,8 @@ static bool inputs(Session* s) {
         auto cmd = static_cast<jintArray>(s->env->CallObjectMethod(s->owner,s->command));
         if (exception(s)) return false;
         if (!cmd) break;
+        // The pass is capped: more may be waiting, so the flag stays up for the next one.
+        if (i == 127) s->state->hasCommand.store(true, std::memory_order_release);
         jint data[4] = {};
         s->env->GetIntArrayRegion(cmd,0,s->env->GetArrayLength(cmd),data);
         s->env->DeleteLocalRef(cmd);
@@ -680,10 +729,80 @@ static bool inputs(Session* s) {
     }
     return true;
 }
-extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeSignal(JNIEnv*, jobject, jlong handle) {
-    if (handle) SetEvent(reinterpret_cast<HANDLE>(handle));
+static NativeState* stateOf(jlong handle) { return reinterpret_cast<NativeState*>(handle); }
+extern "C" JNIEXPORT jlong JNICALL Java_me_rerere_rdp_RdpSession_nativeCreateState(JNIEnv*, jobject) {
+    auto* st = new NativeState();
+    st->event = CreateEvent(nullptr, TRUE, TRUE, nullptr);
+    if (!st->event) { delete st; return 0; }
+    return reinterpret_cast<jlong>(st);
 }
-extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeRun(JNIEnv* env,jobject owner,jstring username,jstring password,jstring domain,jint width,jint height,jint security,jstring directory) {
+extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeDestroyState(JNIEnv*, jobject, jlong handle) {
+    auto* st = stateOf(handle);
+    if (!st) return;
+    CloseHandle(st->event);
+    delete st;
+}
+// Appends [length] bytes of [data] to the ring, waiting while it is full; false once the state is closed.
+extern "C" JNIEXPORT jboolean JNICALL Java_me_rerere_rdp_RdpSession_nativeFeed(JNIEnv* env, jobject, jlong handle, jbyteArray data, jint length) {
+    auto* st = stateOf(handle);
+    if (!st || !data || length < 0 || length > env->GetArrayLength(data)) return JNI_FALSE;
+    jint offset = 0;
+    std::unique_lock<std::mutex> lock(st->ringMutex);
+    while (offset < length) {
+        st->ringNotFull.wait(lock, [&] { return st->count < st->ring.size() || st->closed.load(); });
+        if (st->closed.load()) return JNI_FALSE;
+        const size_t tail = (st->head + st->count) % st->ring.size();
+        const size_t copy = std::min({static_cast<size_t>(length - offset), st->ring.size() - st->count, st->ring.size() - tail});
+        env->GetByteArrayRegion(data, offset, static_cast<jsize>(copy), reinterpret_cast<jbyte*>(st->ring.data() + tail));
+        if (env->ExceptionCheck()) return JNI_FALSE;
+        st->count += copy; offset += static_cast<jint>(copy);
+        st->ringNotEmpty.notify_all();
+        SetEvent(st->event);
+    }
+    return JNI_TRUE;
+}
+extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeEof(JNIEnv*, jobject, jlong handle) {
+    auto* st = stateOf(handle);
+    if (!st) return;
+    { std::lock_guard<std::mutex> lock(st->ringMutex); st->eof = true; }
+    st->ringNotEmpty.notify_all(); st->ringNotFull.notify_all();
+    SetEvent(st->event);
+}
+extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeCloseState(JNIEnv*, jobject, jlong handle) {
+    auto* st = stateOf(handle);
+    if (!st) return;
+    { std::lock_guard<std::mutex> lock(st->ringMutex); st->closed.store(true); }
+    st->ringNotEmpty.notify_all(); st->ringNotFull.notify_all();
+    SetEvent(st->event);
+}
+extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeSetPaused(JNIEnv*, jobject, jlong handle, jboolean paused) {
+    auto* st = stateOf(handle);
+    if (!st) return;
+    st->paused.store(paused != JNI_FALSE);
+    SetEvent(st->event);
+}
+extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeMarkCommand(JNIEnv*, jobject, jlong handle) {
+    auto* st = stateOf(handle);
+    if (!st) return;
+    st->hasCommand.store(true, std::memory_order_release);
+    SetEvent(st->event);
+}
+extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeMarkClipboard(JNIEnv*, jobject, jlong handle) {
+    auto* st = stateOf(handle);
+    if (!st) return;
+    st->hasClipboard.store(true, std::memory_order_release);
+    SetEvent(st->event);
+}
+// Whether the loop has anything to do: bytes or an end of stream, input, a clipboard, a pause change, or closing.
+static bool workReady(Session* s, bool wasPaused) {
+    auto* st = s->state;
+    if (st->closed.load() || st->hasCommand.load() || st->hasClipboard.load() || st->paused.load() != wasPaused) return true;
+    std::lock_guard<std::mutex> lock(st->ringMutex);
+    return st->count > 0 || st->eof;
+}
+extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeRun(JNIEnv* env,jobject owner,jlong stateHandle,jstring username,jstring password,jstring domain,jint width,jint height,jint security,jstring directory) {
+    auto* nativeState = stateOf(stateHandle);
+    if (!nativeState) { env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),"No native state"); return; }
     const char* dir = env->GetStringUTFChars(directory,nullptr);
     if (!dir) return;
     runtimeDirectory=dir;
@@ -710,15 +829,15 @@ extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeRun(JNIEnv
     __android_log_print(ANDROID_LOG_INFO,"MiffanRdp","Context ready");
     auto* s=session(instance->context);
     s->env=env; s->owner=owner; s->decoder=new std::string(); s->clipboard=new Clipboard(); s->perf=new Performance();
-    // Reader/input producers signal this manual event. FreeRDP's reread event also
-    // wakes the loop when a PDU or TLS bytes remain buffered. Handshake waits use Kotlin's condition.
-    s->event=CreateEvent(nullptr,TRUE,TRUE,nullptr);
+    s->lastDecoder=new std::string(); s->lastCodecId=0xFFFFFFFFu; s->writeScratch=nullptr; s->writeScratchCapacity=0; s->lastStatsNs=0;
+    s->state=nativeState;
+    // Reader/input producers signal this manual event (created with the state). FreeRDP's reread event also
+    // wakes the loop when a PDU or TLS bytes remain buffered. Handshake waits use the ring's condition.
+    s->event=nativeState->event;
     auto cls=env->GetObjectClass(owner);
 #define METHOD(field,name,sig) s->field=env->GetMethodID(cls,name,sig)
     METHOD(acquireBitmap,"acquireBitmap","(II)Landroid/graphics/Bitmap;");
     METHOD(releaseBitmap,"releaseBitmap","(Landroid/graphics/Bitmap;)V");
-    METHOD(wakeReady,"onWakeReady","(J)V");
-    METHOD(workAvailable,"workAvailable","()Z");
     METHOD(eventDriven,"eventDriven","()Z");
     METHOD(ackBeforeSink,"ackBeforeSink","()Z");
     METHOD(preferredDecoder,"preferredDecoder","()Ljava/lang/String;");
@@ -726,8 +845,8 @@ extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeRun(JNIEnv
     METHOD(decoderConfiguration,"onDecoderConfiguration","(Ljava/lang/String;)V");
     METHOD(decoderFailure,"onDecoderFailure","()V");
     METHOD(performance,"onPerformance","([D)V");
-    METHOD(read,"readTransport","([B)I"); METHOD(write,"writeTransport","([B)Z"); METHOD(wait,"waitTransport","(I)Z");
-    METHOD(closed,"isClosed","()Z"); METHOD(paused,"isPaused","()Z"); METHOD(command,"nextCommand","()[I");
+    METHOD(write,"writeTransport","([BI)Z");
+    METHOD(command,"nextCommand","()[I");
     METHOD(certificate,"verifyCertificate","(Ljava/lang/String;)Z"); METHOD(size,"onSize","(IILjava/lang/String;)V");
     METHOD(pixels,"onPixels","(IIII[I)V"); METHOD(frame,"onFrame","()V"); METHOD(cursor,"onCursor","(IIII[I)V");
     METHOD(encoding,"onEncoding","(Ljava/lang/String;Ljava/lang/String;)V"); METHOD(failure,"onFailure","(J)V"); METHOD(stats,"publishStats","()V");
@@ -761,7 +880,6 @@ extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeRun(JNIEnv
     configured=freerdp_set_io_callbacks(instance->context,&io) && configured;
     s->sendChannelData=instance->SendChannelData; instance->SendChannelData=sendChannelData;
     active=s;
-    env->CallVoidMethod(owner, s->wakeReady, reinterpret_cast<jlong>(s->event));
     bool eventDriven = env->CallBooleanMethod(owner, s->eventDriven);
     s->earlyAck = env->CallBooleanMethod(owner, s->ackBeforeSink);
     // Confirm the runtime primitive actually selected, not just arm64 build flags.
@@ -779,8 +897,7 @@ extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeRun(JNIEnv
     if (success) {
         bool wasPaused=false;
         while (!stopped(s) && !freerdp_shall_disconnect_context(instance->context)) {
-            bool paused=env->CallBooleanMethod(owner,s->paused);
-            if(exception(s)) break;
+            bool paused=nativeState->paused.load();
             if(paused!=wasPaused) {
                 RECTANGLE_16 area={0,0,static_cast<UINT16>(instance->context->gdi->width-1),static_cast<UINT16>(instance->context->gdi->height-1)};
                 if (!instance->context->update->SuppressOutput(instance->context,paused ? 0 : 1,&area)) break;
@@ -790,18 +907,22 @@ extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeRun(JNIEnv
                 if (!s->callbackFailed) env->CallVoidMethod(owner, s->clipboardFailure);
                 break;
             }
-            if ((!s->clipboard->dirty && !s->clipboard->awaitingAck && !inputs(s)) || !freerdp_check_event_handles(instance->context)) break;
+            if ((!s->clipboard->dirty && !s->clipboard->awaitingAck &&
+                    !(!nativeState->hasCommand.exchange(false, std::memory_order_acq_rel) || inputs(s))) ||
+                !freerdp_check_event_handles(instance->context)) break;
             publishPerformance(s);
-            env->CallVoidMethod(owner,s->stats);
-            if(exception(s)) break;
+            // The statistics are asked for twice a second, not on every pass of the loop.
+            if (perfNow() - s->lastStatsNs >= 500000000ULL) {
+                s->lastStatsNs=perfNow();
+                env->CallVoidMethod(owner,s->stats);
+                if(exception(s)) break;
+            }
             auto waitStart = perfNow();
             if (eventDriven) {
                 // Reset BEFORE checking Kotlin predicates: a concurrent producer either
                 // leaves a pending predicate or signals after reset, so no wake is lost.
                 ResetEvent(s->event);
-                bool ready = env->CallBooleanMethod(owner, s->workAvailable);
-                if (exception(s)) break;
-                if (!ready) {
+                if (!workReady(s, wasPaused)) {
                     HANDLE events[64] = {};
                     auto count = freerdp_get_event_handles(instance->context, events, 64);
                     if (!count) break;
@@ -819,8 +940,8 @@ extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeRun(JNIEnv
     bool disconnectedOk=freerdp_disconnect(instance); (void)disconnectedOk;
     __android_log_print(ANDROID_LOG_INFO,"MiffanRdp","Freeing graphics");
     gdi_free(instance);
-    env->CallVoidMethod(owner, s->wakeReady, static_cast<jlong>(0));
-    CloseHandle(s->event); delete s->decoder; delete s->clipboard; delete s->perf;
+    if (s->writeScratch) env->DeleteGlobalRef(s->writeScratch);
+    delete s->decoder; delete s->lastDecoder; delete s->clipboard; delete s->perf;
     active=nullptr; runtimeDirectory.clear();
     freerdp_context_free(instance); freerdp_free(instance);
     __android_log_print(ANDROID_LOG_INFO,"MiffanRdp","Native session released");

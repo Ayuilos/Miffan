@@ -39,4 +39,20 @@ class SpaceMediaFrameTest {
         assertNull(SpaceMedia.frame(packet("""{"direction":"app_icon","message":{}}""", ByteArray(4))))
         assertNull(SpaceMedia.frame(packet("not json", ByteArray(4))))
     }
+
+    @Test fun acksAreSentForTheFirstFrameThenEveryFourthOrAfter80Ms() {
+        var now = 1_000_000_000L
+        val coalescer = SpaceAckCoalescer(clock = { now })
+        assertTrue("the first frame is acked at once", coalescer.shouldSend())
+        // Frames 2-4 are close together: only the fourth one after the ack is sent.
+        val sent = (1..8).map { now += 1_000_000L; coalescer.shouldSend() }
+        assertEquals(listOf(false, false, false, true, false, false, false, true), sent)
+        // A frame 80 ms after the last ack is sent even when fewer than four came.
+        now += 80_000_000L
+        assertTrue(coalescer.shouldSend())
+        now += 79_000_000L
+        assertTrue(!coalescer.shouldSend())
+        now += 2_000_000L
+        assertTrue(coalescer.shouldSend())
+    }
 }

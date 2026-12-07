@@ -13,6 +13,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -51,42 +52,23 @@ class RdpSession(
     private val remoteClipboard = MutableSharedFlow<String>(extraBufferCapacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val clipboard: SharedFlow<String> = remoteClipboard.asSharedFlow()
     private var clipboardToSend: String? = null
-    val bytesReceived: Long get() = synchronized(bufferLock) { received }
+    val bytesReceived: Long get() = received.get()
     private val mutableStats = MutableStateFlow(RdpStats())
     val stats: StateFlow<RdpStats> = mutableStats.asStateFlow()
     private val closed = AtomicBoolean()
     private val started = AtomicBoolean()
-    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
-    private val bufferLock = Object()
-    private val buffer = ByteArray(1024 * 1024)
-    private var head = 0
-    private var count = 0
-    private var eof = false
-    private var received = 0L
+    private val received = AtomicLong()
     private var sent = 0L
     private var lastNetworkPublish = 0L
     @Volatile private var failure: Throwable? = null
     @Volatile private var paused = false
-    private val wakeLock = Any()
-    private var wakeHandle = 0L
-    private var wakeGeneration = 0L
-    private var observedGeneration = 0L
-    // The worker unregisters under this same lock before destroying the WinPR handle.
-    private fun signalWork() = synchronized(wakeLock) {
-        wakeGeneration++
-        if (wakeHandle != 0L) nativeSignal(wakeHandle)
-    }
-    private fun onWakeReady(handle: Long) = synchronized(wakeLock) {
-        wakeHandle = handle
-        if (handle != 0L) nativeSignal(handle)
-    }
-    private fun workAvailable(): Boolean {
-        val bytes = synchronized(bufferLock) { count > 0 || eof }
-        val changed = synchronized(wakeLock) {
-            (observedGeneration != wakeGeneration).also { observedGeneration = wakeGeneration }
-        }
-        return bytes || changed || isClosed()
-    }
+    // The bytes received from the computer live in a ring in native memory (see NativeState in rdp_jni.cpp),
+    // with the flags the native loop reads; the handle is valid from start() until the session has ended.
+    private val stateLock = Any()
+    private var stateHandle = 0L
+    private fun withState(action: (Long) -> Unit) = synchronized(stateLock) { if (stateHandle != 0L) action(stateHandle) }
+    /** Stops the native loop (and anything feeding it): the session is over or has failed. */
+    private fun stopNative() = withState(::nativeCloseState)
     private fun eventDriven() = options.eventDriven
     private fun ackBeforeSink() = options.ackBeforeSink
     private val commands = ArrayBlockingQueue<IntArray>(4096)
@@ -107,14 +89,21 @@ class RdpSession(
             close()
             throw error
         }
-        reader = Thread({ pump() }, "RDP-stream-reader").also { it.start() }
+        val handle = nativeCreateState()
+        if (handle == 0L) {
+            failure = IllegalStateException("Could not create the native RDP state")
+            close()
+            throw checkNotNull(failure)
+        }
+        synchronized(stateLock) { stateHandle = handle }
+        reader = Thread({ pump(handle) }, "RDP-stream-reader").also { it.start() }
         worker = Thread({
             try {
                 val directory = java.io.File(
                     requireNotNull(System.getProperty("java.io.tmpdir")), "miffan-rdp",
                 ).apply { check(mkdirs() || isDirectory) }.absolutePath
                 nativeRun(
-                    credentials.username, credentials.password, credentials.domain ?: "",
+                    handle, credentials.username, credentials.password, credentials.domain ?: "",
                     options.width, options.height, options.security.ordinal, directory,
                 )
             } catch (error: Throwable) {
@@ -123,6 +112,9 @@ class RdpSession(
                 close()
                 reader?.join()
                 cancellation?.cancel()
+                // Neither thread uses the native state any more.
+                synchronized(stateLock) { stateHandle = 0L }
+                nativeDestroyState(handle)
             }
         }, "RDP-session").also { it.start() }
         cancellation = scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -131,7 +123,7 @@ class RdpSession(
         if (closed.get()) cancellation?.cancel()
     }
 
-    fun setPaused(paused: Boolean) { this.paused = paused; signalWork() }
+    fun setPaused(paused: Boolean) { this.paused = paused; withState { nativeSetPaused(it, paused) } }
     fun pointer(x: Int, y: Int, buttons: Int) = enqueue(intArrayOf(1, x.coerceIn(0, 65535), y.coerceIn(0, 65535), buttons and 127))
     fun key(keysym: Int, down: Boolean) {
         RdpKeys.scancode(keysym)?.let { enqueue(intArrayOf(2, it, if (down) 1 else 0)) }
@@ -143,7 +135,7 @@ class RdpSession(
             text.forEach { commands.offer(intArrayOf(3, it.code)) }
             true
         }
-        if (accepted) signalWork()
+        if (accepted) withState(::nativeMarkCommand)
         return accepted
     }
     fun sendClipboard(text: String) {
@@ -152,85 +144,59 @@ class RdpSession(
             if (closed.get()) return
             clipboardToSend = text // coalesce; keep at most one bounded clipboard in memory
         }
-        signalWork()
+        withState(::nativeMarkClipboard)
     }
     private fun takeClipboard(): String? = synchronized(commands) {
         clipboardToSend.also { clipboardToSend = null }
     }
     private fun onClipboardFailure() {
-        if (!closed.get() && failure == null) failure = IllegalStateException("RDP clipboard negotiation failed")
+        if (!closed.get() && failure == null) {
+            failure = IllegalStateException("RDP clipboard negotiation failed")
+            stopNative()
+        }
     }
     private fun onClipboard(text: String) { if (!closed.get()) remoteClipboard.tryEmit(text) }
-    private fun enqueue(command: IntArray) = synchronized(commands) {
-        if (!closed.get() && !commands.offer(command)) {
-            failure = IllegalStateException("RDP input queue overflow")
+    private fun enqueue(command: IntArray) {
+        synchronized(commands) {
+            if (!closed.get() && !commands.offer(command)) {
+                failure = IllegalStateException("RDP input queue overflow")
+            }
         }
-        signalWork()
+        if (failure != null) stopNative() else withState(::nativeMarkCommand)
     }
 
-    private fun pump() {
-        val chunk = ByteArray(32768)
+    private fun pump(handle: Long) {
+        val chunk = ByteArray(65536)
         try {
             while (!closed.get()) {
                 val length = input.read(chunk)
                 if (length < 0) break
-                var offset = 0
-                synchronized(bufferLock) {
-                    received += length
-                    // Receive counters also advance while the worker is decoding or no
-                    // EndPaint occurs. CAS updates preserve concurrently published timings.
-                    val now = System.nanoTime()
-                    if (options.liveNetworkStats && now - lastNetworkPublish >= 500_000_000L) {
-                        mutableStats.update { it.copy(bytesReceived = received) }
-                        lastNetworkPublish = now
-                    }
-                    while (offset < length && !closed.get()) {
-                        while (count == buffer.size && !closed.get()) bufferLock.wait()
-                        val tail = (head + count) % buffer.size
-                        val copy = minOf(length - offset, buffer.size - count, buffer.size - tail)
-                        chunk.copyInto(buffer, tail, offset, offset + copy)
-                        count += copy
-                        signalWork()
-                        offset += copy
-                        bufferLock.notifyAll()
-                    }
+                val total = received.addAndGet(length.toLong())
+                // Receive counters also advance while the worker is decoding or no
+                // EndPaint occurs. CAS updates preserve concurrently published timings.
+                val now = System.nanoTime()
+                if (options.liveNetworkStats && now - lastNetworkPublish >= 500_000_000L) {
+                    mutableStats.update { it.copy(bytesReceived = total) }
+                    lastNetworkPublish = now
                 }
+                if (!nativeFeed(handle, chunk, length)) break
             }
         } catch (error: Throwable) {
-            if (!closed.get()) failure = error
+            if (!closed.get()) { failure = error; stopNative() }
         } finally {
-            synchronized(bufferLock) { eof = true; bufferLock.notifyAll() }
-            signalWork()
+            nativeEof(handle)
         }
     }
 
-    // JNI entry points. The byte stream is nonblocking to FreeRDP, even for blocking SSH streams.
-    private fun readTransport(bytes: ByteArray): Int = synchronized(bufferLock) {
-        if (closed.get()) return -1
-        if (count == 0) return if (eof) -1 else 0
-        val length = minOf(count, bytes.size)
-        val first = minOf(length, buffer.size - head)
-        buffer.copyInto(bytes, 0, head, head + first)
-        if (first < length) buffer.copyInto(bytes, first, 0, length - first)
-        head = (head + length) % buffer.size
-        count -= length
-        bufferLock.notifyAll()
-        length
-    }
-    private fun writeTransport(bytes: ByteArray): Boolean = try {
-        if (closed.get()) false else { output.write(bytes); output.flush(); sent += bytes.size; true }
-    } catch (error: Throwable) { if (!closed.get()) failure = error; false }
-    private fun waitTransport(timeout: Int): Boolean = synchronized(bufferLock) {
-        if (count == 0 && !eof && !closed.get()) bufferLock.wait(timeout.coerceIn(1, 50).toLong())
-        count > 0 || eof || closed.get()
-    }
-    private fun isClosed() = closed.get() || failure != null
-    private fun isPaused() = paused
+    // JNI entry point: the bytes of one write to the computer, in the first [length] bytes of [bytes].
+    private fun writeTransport(bytes: ByteArray, length: Int): Boolean = try {
+        if (closed.get()) false else { output.write(bytes, 0, length); output.flush(); sent += length; true }
+    } catch (error: Throwable) { if (!closed.get()) { failure = error; stopNative() }; false }
     private fun nextCommand(): IntArray? = synchronized(commands) { commands.poll() }
     private fun verifyCertificate(actual: String): Boolean {
         fingerprint.value = actual
         return CertificateFingerprint.matches(options.certificateSha256, actual).also {
-            if (!it) failure = SecurityException("RDP certificate SHA-256 mismatch")
+            if (!it) { failure = SecurityException("RDP certificate SHA-256 mismatch"); stopNative() }
         }
     }
     private fun onSize(width: Int, height: Int, security: String) {
@@ -310,7 +276,10 @@ class RdpSession(
         return flags
     }
     private fun onDecoderFailure() {
-        if (!closed.get() && failure == null) failure = IllegalStateException("MediaCodec timed out waiting for an RDP frame (5 seconds)")
+        if (!closed.get() && failure == null) {
+            failure = IllegalStateException("MediaCodec timed out waiting for an RDP frame (5 seconds)")
+            stopNative()
+        }
     }
     private fun onDecoderConfiguration(configuration: String) {
         mutableStats.update { it.copy(decoderConfiguration = configuration) }
@@ -346,7 +315,7 @@ class RdpSession(
         if (options.liveNetworkStats) mutableStats.update { it.copy(bytesReceived = bytesReceived, bytesSent = sent) }
         if (elapsed < 500_000_000) return
         mutableStats.update { it.copy(frames = frames, framesPerSecond = windowFrames * 1e9 / elapsed,
-            bytesReceived = synchronized(bufferLock) { received }, bytesSent = sent) }
+            bytesReceived = received.get(), bytesSent = sent) }
         if (now - lastPerfLog >= 2_000_000_000L) {
             val s = mutableStats.value
             fun ms(last: Double, mean: Double, max: Double) = String.format(Locale.ROOT, "%.2f/%.2f/%.2f", last, mean, max)
@@ -371,9 +340,8 @@ class RdpSession(
     /** Closes the owned transport to unblock both IO threads; native cleanup happens on the worker. */
     @Synchronized override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        signalWork()
+        stopNative()
         runCatching { transport.close() }
-        synchronized(bufferLock) { bufferLock.notifyAll() }
         synchronized(commands) { commands.clear(); clipboardToSend = null }
         mutableState.value = RemoteScreenState.Closed(failure)
         cancellation?.cancel()
@@ -384,7 +352,14 @@ class RdpSession(
         listOfNotNull(worker, reader).forEach { it.join(((deadline - System.nanoTime()) / 1_000_000).coerceAtLeast(1)) }
         return worker?.isAlive != true && reader?.isAlive != true
     }
-    private external fun nativeSignal(handle: Long)
-    private external fun nativeRun(username: String, password: String, domain: String, width: Int, height: Int, security: Int, directory: String)
+    private external fun nativeCreateState(): Long
+    private external fun nativeDestroyState(handle: Long)
+    private external fun nativeFeed(handle: Long, data: ByteArray, length: Int): Boolean
+    private external fun nativeEof(handle: Long)
+    private external fun nativeCloseState(handle: Long)
+    private external fun nativeSetPaused(handle: Long, paused: Boolean)
+    private external fun nativeMarkCommand(handle: Long)
+    private external fun nativeMarkClipboard(handle: Long)
+    private external fun nativeRun(handle: Long, username: String, password: String, domain: String, width: Int, height: Int, security: Int, directory: String)
     private object Native { fun load() { System.loadLibrary("miffanrdp") } }
 }

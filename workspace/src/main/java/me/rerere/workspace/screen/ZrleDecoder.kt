@@ -54,9 +54,26 @@ internal class ZrleDecoder(private val format: RfbPixelFormat) {
         val pixels = fb.pixels
         val stride = fb.width
         when {
-            sub == 0 -> for (dy in 0 until h) {
-                var o = (y + dy) * stride + x
-                repeat(w) { pixels[o++] = cpixel() }
+            sub == 0 -> when (format) {
+                RfbPixelFormat.RGB888 -> for (dy in 0 until h) {
+                    var o = (y + dy) * stride + x
+                    var p = pos
+                    for (dx in 0 until w) {
+                        pixels[o++] = 0xFF shl 24 or ((data[p + 2].toInt() and 0xFF) shl 16) or
+                            ((data[p + 1].toInt() and 0xFF) shl 8) or (data[p].toInt() and 0xFF)
+                        p += 3
+                    }
+                    pos = p
+                }
+                RfbPixelFormat.RGB565 -> for (dy in 0 until h) {
+                    var o = (y + dy) * stride + x
+                    var p = pos
+                    for (dx in 0 until w) {
+                        pixels[o++] = RGB565_TO_ARGB[(data[p].toInt() and 0xFF) or ((data[p + 1].toInt() and 0xFF) shl 8)]
+                        p += 2
+                    }
+                    pos = p
+                }
             }
             sub == 1 -> {
                 val c = cpixel()
@@ -89,11 +106,9 @@ internal class ZrleDecoder(private val format: RfbPixelFormat) {
                 val total = w * h
                 while (i < total) {
                     val c = cpixel()
-                    val run = runLength()
-                    repeat(run) {
-                        pixels[(y + i / w) * stride + x + i % w] = c
-                        i++
-                    }
+                    val run = minOf(runLength(), total - i)
+                    fillRun(pixels, stride, x, y, w, i, run, c)
+                    i += run
                 }
             }
             sub >= 130 -> {
@@ -104,14 +119,27 @@ internal class ZrleDecoder(private val format: RfbPixelFormat) {
                 while (i < total) {
                     val index = u8()
                     val c = palette[index and 0x7F]
-                    val run = if (index and 0x80 != 0) runLength() else 1
-                    repeat(run) {
-                        pixels[(y + i / w) * stride + x + i % w] = c
-                        i++
-                    }
+                    val run = minOf(if (index and 0x80 != 0) runLength() else 1, total - i)
+                    fillRun(pixels, stride, x, y, w, i, run, c)
+                    i += run
                 }
             }
             else -> throw IOException("Invalid ZRLE subencoding $sub")
+        }
+    }
+
+    /** Fills [run] pixels of a [w]-wide tile at ([x], [y]) from tile pixel number [start], a row span at a time. */
+    private fun fillRun(pixels: IntArray, stride: Int, x: Int, y: Int, w: Int, start: Int, run: Int, c: Int) {
+        var dy = start / w
+        var dx = start - dy * w
+        var left = run
+        while (left > 0) {
+            val span = minOf(left, w - dx)
+            val base = (y + dy) * stride + x + dx
+            java.util.Arrays.fill(pixels, base, base + span, c)
+            left -= span
+            dx = 0
+            dy++
         }
     }
 

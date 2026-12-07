@@ -19,11 +19,18 @@ import java.nio.ByteOrder
 
 /** Disabled by default. Owns playback only; no capture or microphone path. */
 class StreamAudioControl internal constructor(context: Context,
-    private val stats: ((StreamStats) -> StreamStats) -> Unit) : Closeable {
+    private val stats: ((StreamStats) -> StreamStats) -> Unit,
+    /** Told whenever playback turns on or off. */
+    private val onEnabledChange: (Boolean) -> Unit = {}) : Closeable {
     private val manager = context.getSystemService(AudioManager::class.java)
     private val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
-    private val lock = Any()
+    // The pump thread waits on this monitor: idle while nothing plays, woken by a packet or a change.
+    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+    private val lock = java.lang.Object()
+    private var pendingPlayed = 0L
+    private var pendingWritten = 0L
+    private var lastStatsFlush = 0L
     private val mutableEnabled = MutableStateFlow(false)
     val enabled: StateFlow<Boolean> = mutableEnabled.asStateFlow()
     private var closed = false
@@ -56,13 +63,16 @@ class StreamAudioControl internal constructor(context: Context,
             disable(); stats { it.copy(audioError = "Audio focus denied") }; return@synchronized
         }
         mutableEnabled.value = true
+        onEnabledChange(true)
         stats { it.copy(audioError = null) }
         if (worker == null) worker = Thread(::pump, "StreamOpusOutput").apply { isDaemon = true; start() }
+        lock.notifyAll()
     }
 
     internal fun configure(value: StreamOpusConfig) = synchronized(lock) {
         releasePlayback(); config = value
         try { value.header() } catch (_: Exception) { fail("Unsupported negotiated Opus configuration") }
+        lock.notifyAll()
     }
 
     internal fun packet(bytes: ByteArray) = synchronized(lock) {
@@ -73,6 +83,7 @@ class StreamAudioControl internal constructor(context: Context,
             packets.clear(); drop()
         }
         packets.addLast(Packet(bytes, now))
+        lock.notifyAll()
     }
 
     private fun createPlayback(c: StreamOpusConfig) {
@@ -113,7 +124,7 @@ class StreamAudioControl internal constructor(context: Context,
                         val head = output.playbackHeadPosition.toLong() and 0xffffffffL
                         val advanced = (head - lastHead) and 0xffffffffL
                         lastHead = head
-                        if (advanced > 0) stats { it.copy(audioPlayedFrames = it.audioPlayedFrames + advanced) }
+                        pendingPlayed += advanced
                         while (pcmPending.firstOrNull()?.let { it.first <= head } == true) pcmPending.removeFirst()
                         if (written - head > c.rate / 10 ||
                             pcmPending.firstOrNull()?.let { audioBacklogExpired(it.second, System.nanoTime()) } == true) {
@@ -133,7 +144,7 @@ class StreamAudioControl internal constructor(context: Context,
                                             check(n >= 0) { "AudioTrack write failed" }
                                             written += n / 4
                                             if (n > 0) pcmPending.addLast(written to info.presentationTimeUs * 1000)
-                                            stats { it.copy(audioWrittenFrames = it.audioWrittenFrames + n / 4) }
+                                            pendingWritten += n / 4
                                             if (n < info.size) drop() // Unwritten PCM is discarded, never retried late.
                                         }
                                     }
@@ -160,16 +171,31 @@ class StreamAudioControl internal constructor(context: Context,
                                 }
                             }
                         }
+                        flushStats(false)
                     } catch (_: Exception) { fail("Opus playback failed") }
                 }
+                if (closed) return
+                // Idle while nothing plays; while playing, a packet wakes it at once and the decoder's
+                // output is looked at again within 2 ms.
+                if (mutableEnabled.value && config != null) lock.wait(2) else lock.wait()
             }
-            Thread.sleep(if (enabled.value) 2 else 20)
         }
+    }
+
+    /** The played/written counts reach [stats] at most every 100 ms, not on every pass of the pump. */
+    private fun flushStats(force: Boolean) {
+        if (pendingPlayed == 0L && pendingWritten == 0L) return
+        val now = System.nanoTime()
+        if (!force && now - lastStatsFlush < 100_000_000L) return
+        val played = pendingPlayed; val written = pendingWritten
+        pendingPlayed = 0; pendingWritten = 0; lastStatsFlush = now
+        stats { it.copy(audioPlayedFrames = it.audioPlayedFrames + played, audioWrittenFrames = it.audioWrittenFrames + written) }
     }
 
     private fun drop() { stats { it.copy(audioBacklogDrops = it.audioBacklogDrops + 1) } }
     private fun fail(reason: String) { disable(); stats { it.copy(audioError = reason) } }
     private fun releasePlayback() {
+        flushStats(true)
         packets.clear()
         track?.let { runCatching { it.pause() }; runCatching { it.flush() }; runCatching { it.release() } }; track = null
         codec?.let { runCatching { it.stop() }; runCatching { it.release() } }; codec = null
@@ -178,13 +204,15 @@ class StreamAudioControl internal constructor(context: Context,
     }
     private fun disable() {
         mutableEnabled.value = false; ++generation
+        onEnabledChange(false)
         releasePlayback()
         focus?.let { manager.abandonAudioFocusRequest(it) }; focus = null
+        lock.notifyAll()
     }
     override fun close() {
         val thread = synchronized(lock) {
             if (closed) return
-            closed = true; disable(); worker
+            closed = true; disable(); lock.notifyAll(); worker
         }
         if (Thread.currentThread() !== thread) thread?.join(2000)
     }

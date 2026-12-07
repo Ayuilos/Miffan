@@ -51,11 +51,20 @@ enum class RfbPixelFormat(
     fun green(pixel: Int) = pixel shr greenShift and greenMax
     fun blue(pixel: Int) = pixel shr blueShift and blueMax
 
-    fun toArgb(pixel: Int): Int = argb(red(pixel), green(pixel), blue(pixel))
+    fun toArgb(pixel: Int): Int =
+        if (this == RGB565) RGB565_TO_ARGB[pixel and 0xFFFF] else argb(red(pixel), green(pixel), blue(pixel))
 
     /** Builds an opaque ARGB colour from components in this format's ranges. */
     fun argb(r: Int, g: Int, b: Int): Int =
         0xFF shl 24 or (scale(r, redMax) shl 16) or (scale(g, greenMax) shl 8) or scale(b, blueMax)
 
     private fun scale(value: Int, max: Int): Int = if (max == 255) value else (value * 255 + max / 2) / max
+}
+
+/** Every RGB565 pixel as opaque ARGB, with the same rounding as [RfbPixelFormat.argb]: one lookup per pixel. */
+internal val RGB565_TO_ARGB = IntArray(65536) { v ->
+    val r = v shr 11 and 31
+    val g = v shr 5 and 63
+    val b = v and 31
+    0xFF shl 24 or (((r * 255 + 15) / 31) shl 16) or (((g * 255 + 31) / 63) shl 8) or ((b * 255 + 15) / 31)
 }

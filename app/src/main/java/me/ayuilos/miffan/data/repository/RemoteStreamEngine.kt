@@ -27,6 +27,7 @@ import me.rerere.stream.StreamConfig
 import me.rerere.stream.StreamException
 import me.rerere.stream.StreamFailureReason
 import me.rerere.stream.StreamHost
+import me.rerere.stream.StreamServerInfo
 import me.rerere.stream.StreamSession
 import me.rerere.stream.StreamState
 import me.rerere.stream.StreamTcpChannel
@@ -98,13 +99,15 @@ internal class RemoteStreamEngine(private val identities: RemoteStreamIdentitySt
     suspend fun open(ssh: RemoteWorkspaceSession, row: RemoteHostEntity, probe: SunshineProbe,
         writeClipboard: (String) -> Unit, budgetMillis: Long = STREAM_OPEN_BUDGET_MILLIS, config: StreamConfig = RemoteScreenQuality.BALANCED.streamConfig(),
         platform: RemoteScreenPlatform = RemoteScreenPlatform.LINUX): StreamOpenResult =
-        runPreflightAndOpen(ssh, row, probe, budgetMillis, streamTimeoutMillis = 3_000) { host, app ->
+        runPreflightAndOpen(ssh, row, probe, budgetMillis, streamTimeoutMillis = 3_000) { host, app, info ->
             val network = routes.snapshot()
             val ordered = candidates(row, probe, network)
             val attempted = mutableListOf<String>()
             for (address in ordered.addresses) {
                 attempted += address
-                val outcome = tryCandidate(host, row, probe, app, address, config, writeClipboard, platform, udpTransport = null)
+                val outcome = tryCandidate(host, row, probe, app, address, config, writeClipboard, platform, udpTransport = null,
+                    // Only the first attempt: a failed one may have started the app, which changes what serverinfo says.
+                    serverInfo = info.takeIf { attempted.size == 1 })
                 if (outcome.session != null) {
                     if (routes.snapshot().key == network.key) {
                         routes.success(row.id, row.connectionRevision, network.key, address)
@@ -127,7 +130,7 @@ internal class RemoteStreamEngine(private val identities: RemoteStreamIdentitySt
         budgetMillis: Long = maxOf(STREAM_OPEN_BUDGET_MILLIS, 15_000L),
         config: StreamConfig = RemoteScreenQuality.BALANCED.streamConfig(),
         platform: RemoteScreenPlatform = RemoteScreenPlatform.LINUX,
-    ): StreamOpenResult = runPreflightAndOpen(ssh, row, probe, budgetMillis, streamTimeoutMillis = 5_000) { host, app ->
+    ): StreamOpenResult = runPreflightAndOpen(ssh, row, probe, budgetMillis, streamTimeoutMillis = 5_000) { host, app, info ->
         val dgram = try {
             openDatagram()
         } catch (error: CancellationException) {
@@ -152,7 +155,7 @@ internal class RemoteStreamEngine(private val identities: RemoteStreamIdentitySt
         }
         val effectiveConfig = config.cappedForRelay(dgram.ready.pace.kbps)
         val outcome = try {
-            tryCandidate(host, row, probe, app, "127.0.0.1", effectiveConfig, writeClipboard, platform, udpTransport = transport)
+            tryCandidate(host, row, probe, app, "127.0.0.1", effectiveConfig, writeClipboard, platform, udpTransport = transport, serverInfo = info)
         } catch (error: Throwable) {
             runCatching { dgram.close() }
             throw error
@@ -171,7 +174,7 @@ internal class RemoteStreamEngine(private val identities: RemoteStreamIdentitySt
         probe: SunshineProbe,
         budgetMillis: Long,
         streamTimeoutMillis: Int,
-        block: suspend (host: StreamHost, app: StreamApp) -> StreamOpenResult,
+        block: suspend (host: StreamHost, app: StreamApp, info: StreamServerInfo) -> StreamOpenResult,
     ): StreamOpenResult {
         verifyCertificate(row.streamCertificateSha256, probe)
         streamPreflightFallback(probe)?.let { return StreamOpenResult(fallback = RemoteStreamFallback(it)) }
@@ -190,7 +193,7 @@ internal class RemoteStreamEngine(private val identities: RemoteStreamIdentitySt
                     created.apps().firstOrNull { it.name.equals("Desktop", ignoreCase = true) }
                         ?: return@withTimeout StreamOpenResult(fallback = RemoteStreamFallback(RemoteStreamFallbackReason.HOST_REJECTED, "Desktop application unavailable"))
                 pendingUntil[identityKey]?.let { until -> delay(((until - System.nanoTime()) / 1_000_000).coerceAtLeast(0)) }
-                block(created, app)
+                block(created, app, info)
             }
         } catch (error: RemoteStreamCertificateChangedException) { throw error }
         catch (error: RelayException) { throw error }
@@ -217,6 +220,7 @@ internal class RemoteStreamEngine(private val identities: RemoteStreamIdentitySt
         writeClipboard: (String) -> Unit,
         platform: RemoteScreenPlatform,
         udpTransport: StreamUdpTransport?,
+        serverInfo: StreamServerInfo? = null,
     ): StreamOpenResult {
         val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         var delegate: StreamSession? = null
@@ -228,7 +232,7 @@ internal class RemoteStreamEngine(private val identities: RemoteStreamIdentitySt
             reader.setOnImageAvailableListener({ source ->
                 runCatching { source.acquireLatestImage()?.close() }
             }, Handler(drain.looper))
-            delegate = StreamSession(host, app, address, config, reader.surface, context, udpTransport)
+            delegate = StreamSession(host, app, address, config, reader.surface, context, udpTransport, serverInfo)
             configureSessionForTest?.invoke(delegate)
             delegate.start(lifetime)
             return when (val state = delegate.state.first { it !is StreamState.Connecting }) {

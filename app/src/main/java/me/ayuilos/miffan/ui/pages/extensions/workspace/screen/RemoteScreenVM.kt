@@ -395,7 +395,11 @@ class RemoteScreenVM(
     /** The user touched the screen: take the desktop now, before a tap or drag sends any input. */
     fun takeControl() = userInput()
 
+    /** When the user last touched the screen (elapsedRealtime), for how closely the front window is watched. */
+    @Volatile private var lastInputElapsedMs = 0L
+
     private fun userInput() {
+        lastInputElapsedMs = android.os.SystemClock.elapsedRealtime()
         _controlKey.value?.let { if (control.controller(it) != RemoteController.USER) control.userTakesOver(it) }
     }
 
@@ -456,7 +460,8 @@ class RemoteScreenVM(
         }
     }
 
-    private val jpeg = RfbJpegDecoder { bytes, length, fb, x, y, w, h -> decodeJpeg(bytes, length, fb, x, y, w, h) }
+    private val jpegTiles = JpegTileDecoder()
+    private val jpeg = RfbJpegDecoder { bytes, length, fb, x, y, w, h -> jpegTiles.decode(bytes, length, fb, x, y, w, h) }
 
     init {
         viewModelScope.launch { for (job in keyboard) job() }
@@ -1093,7 +1098,15 @@ class RemoteScreenVM(
                     if (shown != null) launch {
                         while (true) {
                             if (visible) repository.hostWindowInFront(args.workspaceId, shown)?.let(session::noteFront)
-                            delay(FRONT_CHECK_MILLIS)
+                            // Often while the user is working in the window, rarely when nothing is touched or
+                            // the page is hidden; each check is a round trip, and through a relay a slow one.
+                            val relayed = opened.relayMediaKbps != null
+                            val active = SystemClock.elapsedRealtime() - lastInputElapsedMs <= FRONT_CHECK_ACTIVE_WINDOW_MILLIS
+                            delay(when {
+                                !visible -> FRONT_CHECK_HIDDEN_MILLIS
+                                active -> if (relayed) FRONT_CHECK_ACTIVE_RELAY_MILLIS else FRONT_CHECK_MILLIS
+                                else -> if (relayed) FRONT_CHECK_IDLE_RELAY_MILLIS else FRONT_CHECK_IDLE_MILLIS
+                            })
                         }
                     }
                     val mac = opened.platform == RemoteScreenPlatform.MACOS
@@ -1191,18 +1204,71 @@ class RemoteScreenVM(
         close()
         heldVnc?.close()
         heldVnc = null
+        jpegTiles.release()
+    }
+}
+
+/**
+ * Decodes the JPEG tiles of a VNC picture into the framebuffer, into one Bitmap that is kept between
+ * tiles instead of a new one for each (a busy screen sends dozens a second). A decoder that will not
+ * take the reused Bitmap gets a fresh one, as before.
+ */
+private class JpegTileDecoder {
+    private var reusable: Bitmap? = null
+    private var released = false
+
+    @Synchronized fun decode(bytes: ByteArray, length: Int, fb: Framebuffer, x: Int, y: Int, w: Int, h: Int) {
+        val decoded = decodeInto(bytes, length) ?: throw java.io.IOException("Invalid JPEG rectangle")
+        try {
+            decoded.getPixels(fb.pixels, y * fb.width + x, fb.width, 0, 0, minOf(w, decoded.width), minOf(h, decoded.height))
+        } finally {
+            if (decoded === reusable && !released) Unit else decoded.recycle()
+        }
+    }
+
+    private fun decodeInto(bytes: ByteArray, length: Int): Bitmap? {
+        if (released) return BitmapFactory.decodeByteArray(bytes, 0, length)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, length, bounds)
+        val needed = bounds.outWidth.toLong() * bounds.outHeight * 4
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || needed > MAX_TILE_BYTES) return BitmapFactory.decodeByteArray(bytes, 0, length)
+        var target = reusable
+        if (target == null || target.isRecycled || target.allocationByteCount < needed) {
+            target?.recycle()
+            target = runCatching { Bitmap.createBitmap(bounds.outWidth, bounds.outHeight, Bitmap.Config.ARGB_8888) }.getOrNull()
+            reusable = target
+        }
+        if (target == null) return BitmapFactory.decodeByteArray(bytes, 0, length)
+        val options = BitmapFactory.Options().apply {
+            inMutable = true
+            inBitmap = target
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inSampleSize = 1
+        }
+        val result = try {
+            BitmapFactory.decodeByteArray(bytes, 0, length, options)
+        } catch (_: IllegalArgumentException) {
+            // This decoder will not reuse the Bitmap: do not try again with it.
+            target.recycle()
+            reusable = null
+            return BitmapFactory.decodeByteArray(bytes, 0, length)
+        }
+        if (result != null && result !== target) {
+            // The decoder gave another Bitmap; the reused one is of no use.
+            target.recycle()
+            reusable = null
+        }
+        return result
+    }
+
+    @Synchronized fun release() {
+        released = true
+        reusable?.recycle()
+        reusable = null
     }
 
     private companion object {
-        fun decodeJpeg(bytes: ByteArray, length: Int, fb: Framebuffer, x: Int, y: Int, w: Int, h: Int) {
-            val decoded = BitmapFactory.decodeByteArray(bytes, 0, length)
-                ?: throw java.io.IOException("Invalid JPEG rectangle")
-            try {
-                decoded.getPixels(fb.pixels, y * fb.width + x, fb.width, 0, 0, minOf(w, decoded.width), minOf(h, decoded.height))
-            } finally {
-                decoded.recycle()
-            }
-        }
+        const val MAX_TILE_BYTES = 64L * 1024 * 1024
     }
 }
 
@@ -1230,7 +1296,13 @@ private const val METERED_STREAM_KEY = "stream_metered_warned"
 internal const val SCREEN_HINTS = "remote_screen_hints"
 private const val WINDOW_REFRESH_MILLIS = 2_000L
 private const val WINDOW_IDLE_REFRESH_MILLIS = 10_000L
-private const val FRONT_CHECK_MILLIS = 1_000L
+private const val FRONT_CHECK_MILLIS = 1_500L
+private const val FRONT_CHECK_ACTIVE_RELAY_MILLIS = 2_500L
+private const val FRONT_CHECK_IDLE_MILLIS = 5_000L
+private const val FRONT_CHECK_IDLE_RELAY_MILLIS = 8_000L
+private const val FRONT_CHECK_HIDDEN_MILLIS = 5_000L
+/** Input this recent counts as the user working in the window. */
+private const val FRONT_CHECK_ACTIVE_WINDOW_MILLIS = 10_000L
 
 /**
  * A video picture lives in its TextureView, out of the VM's reach: [reader] reads it while the view

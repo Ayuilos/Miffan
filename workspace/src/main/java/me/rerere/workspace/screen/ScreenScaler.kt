@@ -33,23 +33,32 @@ internal object ScreenScaler {
         }
         val maxX = fb.width - 1
         val maxY = fb.height - 1
+        // Output columns whose whole 2x2 block lies inside the framebuffer need no clamping.
+        val interior = if (maxX >= 1) minOf(out.width, maxOf(0, (maxX - 1) / 2 - out.x + 1)) else 0
         var i = 0
         for (row in 0 until out.height) {
             val y0 = minOf((out.y + row) * 2, maxY)
             val y1 = minOf(y0 + 1, maxY)
-            for (col in 0 until out.width) {
-                val x0 = minOf((out.x + col) * 2, maxX)
-                val x1 = minOf(x0 + 1, maxX)
-                val a = src[y0 * stride + x0]
-                val b = src[y0 * stride + x1]
-                val c = src[y1 * stride + x0]
-                val d = src[y1 * stride + x1]
-                val r = ((a shr 16 and 0xFF) + (b shr 16 and 0xFF) + (c shr 16 and 0xFF) + (d shr 16 and 0xFF) + 2) shr 2
-                val g = ((a shr 8 and 0xFF) + (b shr 8 and 0xFF) + (c shr 8 and 0xFF) + (d shr 8 and 0xFF) + 2) shr 2
-                val bl = ((a and 0xFF) + (b and 0xFF) + (c and 0xFF) + (d and 0xFF) + 2) shr 2
-                dst[i++] = 0xFF shl 24 or (r shl 16) or (g shl 8) or bl
+            val row0 = y0 * stride
+            val row1 = y1 * stride
+            var x0 = out.x * 2
+            for (col in 0 until interior) {
+                dst[i++] = average(src[row0 + x0], src[row0 + x0 + 1], src[row1 + x0], src[row1 + x0 + 1])
+                x0 += 2
+            }
+            for (col in interior until out.width) {
+                val cx0 = minOf((out.x + col) * 2, maxX)
+                val cx1 = minOf(cx0 + 1, maxX)
+                dst[i++] = average(src[row0 + cx0], src[row0 + cx1], src[row1 + cx0], src[row1 + cx1])
             }
         }
+    }
+
+    /** Per-channel (a + b + c + d + 2) / 4 of opaque pixels: red and blue together, in two 16-bit lanes. */
+    private fun average(a: Int, b: Int, c: Int, d: Int): Int {
+        val rb = (((a and 0x00FF00FF) + (b and 0x00FF00FF) + (c and 0x00FF00FF) + (d and 0x00FF00FF) + 0x00020002) ushr 2) and 0x00FF00FF
+        val g = ((((a ushr 8) and 0xFF) + ((b ushr 8) and 0xFF) + ((c ushr 8) and 0xFF) + ((d ushr 8) and 0xFF) + 2) ushr 2) shl 8
+        return 0xFF shl 24 or rb or g
     }
 
     /** Few large uploads beat many tiny ones; fall back to the bounding box past [limit] rects. */

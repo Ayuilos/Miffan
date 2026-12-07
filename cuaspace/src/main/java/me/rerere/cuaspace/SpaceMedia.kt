@@ -158,12 +158,15 @@ class SpaceMedia internal constructor(
         control("request_keyframe", buildJsonObject { put("session_id", opened.media_session_id) })
     }
     @Volatile private var lastKeyframeRequest = 0L
+    private val ackCoalescer = SpaceAckCoalescer()
 
     /**
      * Reports frame [sequence] decoded. Optional flow control (`frame_ack.v1`): with acks the server keeps
      * only about two seconds of frames unacknowledged, so a slow link drops frames instead of falling behind.
      */
     override fun ack(sequence: Long) {
+        // Acks are cumulative, so every few frames (or after 80 ms) is as good as one per frame.
+        if (!ackCoalescer.shouldSend()) return
         control("frame_ack", buildJsonObject {
             put("session_id", opened.media_session_id)
             put("sequence", sequence)
@@ -332,5 +335,31 @@ class SpaceMedia internal constructor(
                 }
             }
         }
+    }
+}
+
+/**
+ * Decides which decoded frames are worth a `frame_ack`: the first one, then one in every [everyFrames],
+ * and any that comes [intervalNanos] after the last ack (a slow stream is acked frame by frame).
+ */
+internal class SpaceAckCoalescer(
+    private val everyFrames: Int = 4,
+    private val intervalNanos: Long = 80_000_000L,
+    private val clock: () -> Long = System::nanoTime,
+) {
+    private var hasAcked = false
+    private var sinceAck = 0
+    private var lastAckNanos = 0L
+
+    @Synchronized fun shouldSend(): Boolean {
+        val now = clock()
+        sinceAck++
+        if (!hasAcked || sinceAck >= everyFrames || now - lastAckNanos >= intervalNanos) {
+            hasAcked = true
+            sinceAck = 0
+            lastAckNanos = now
+            return true
+        }
+        return false
     }
 }

@@ -7,6 +7,8 @@ extern "C" {
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -19,13 +21,18 @@ extern "C" {
 #include <mutex>
 #include <atomic>
 #include <cstring>
+#include <algorithm>
+#include <array>
+#include <unordered_map>
 
 static JavaVM* vm;
 static jobject owner;
-static jmethodID openMethod, openUdpMethod, setupMethod, frameMethod, eventMethod, stoppedMethod, audioSetupMethod, audioDataMethod, receivedMethod;
+static jmethodID openMethod, openUdpMethod, setupMethod, frameBufMethod, eventMethod, stoppedMethod, audioSetupMethod, audioDataMethod, receivedMethod;
 static std::mutex inputMutex;
 static bool acceptingInput;
 static std::atomic<long long> audioPackets{0}, receivedBytes{0};
+// Whether the Java side plays audio; when it does not, packets are counted and dropped without a JNI call.
+static std::atomic<bool> audioEnabled{false};
 static void receivedMedia(int bytes) { receivedBytes += bytes; }
 static void publishReceived(JNIEnv* e) {
     auto count = receivedBytes.exchange(0);
@@ -33,51 +40,73 @@ static void publishReceived(JNIEnv* e) {
     if (e->ExceptionCheck()) e->ExceptionClear();
 }
 static std::atomic<long long> fecFailureEvents{0}, idrRequestsSent{0};
-static JNIEnv* env(bool& attached) {
-    JNIEnv* e = nullptr; attached = vm->GetEnv((void**)&e, JNI_VERSION_1_6) != JNI_OK;
-    if (attached) vm->AttachCurrentThread(&e, nullptr);
+// moonlight-common-c calls back from its own threads, hundreds of times a second. Such a thread is
+// attached to the VM once and detached when the thread ends (the key's destructor), not around each call.
+static pthread_key_t jniDetachKey;
+static JNIEnv* threadEnv() {
+    JNIEnv* e = nullptr;
+    if (vm->GetEnv((void**)&e, JNI_VERSION_1_6) == JNI_OK) return e;
+    if (vm->AttachCurrentThread(&e, nullptr) != JNI_OK) return nullptr;
+    pthread_setspecific(jniDetachKey, reinterpret_cast<void*>(1));
     return e;
 }
-static void detach(bool attached) { if (attached) vm->DetachCurrentThread(); }
 static void event(int kind, int stage, int code) {
-    bool attached; auto e = env(attached);
+    auto e = threadEnv();
     e->CallVoidMethod(owner, eventMethod, kind, stage, code);
     if (e->ExceptionCheck()) e->ExceptionClear();
-    detach(attached);
 }
 static int openTcp(unsigned short port) {
-    bool attached; auto e = env(attached);
+    auto e = threadEnv();
     int fd = e->CallIntMethod(owner, openMethod, (int)port);
     if (e->ExceptionCheck()) { e->ExceptionClear(); fd = -1; }
     if (fd < 0) errno = ECONNREFUSED;
-    detach(attached); return fd;
+    return fd;
 }
 static int openUdp(unsigned char flow) {
-    bool attached; auto e = env(attached);
+    auto e = threadEnv();
     int fd = e->CallIntMethod(owner, openUdpMethod, (int)flow);
     if (e->ExceptionCheck()) { e->ExceptionClear(); fd = -1; }
     if (fd < 0) errno = ECONNREFUSED;
-    detach(attached); return fd;
+    return fd;
 }
 static int setup(int format, int w, int h, int fps, void*, int) {
-    bool attached; auto e = env(attached);
+    auto e = threadEnv();
     bool ok = e->CallBooleanMethod(owner, setupMethod, format, w, h, fps);
     if (e->ExceptionCheck()) { e->ExceptionClear(); ok = false; }
-    detach(attached); return ok ? 0 : -200;
+    return ok ? 0 : -200;
+}
+// Each frame is assembled in one native buffer that Java sees as a direct ByteBuffer, so a frame costs
+// no Java array and no copy through JNI. Only the one decoder thread calls submit.
+static std::vector<uint8_t> videoFrameBuf;
+static jobject videoFrameDirect = nullptr;
+static void releaseVideoFrameBuffer(JNIEnv* e) {
+    if (videoFrameDirect) { e->DeleteGlobalRef(videoFrameDirect); videoFrameDirect = nullptr; }
+    std::vector<uint8_t>().swap(videoFrameBuf);
 }
 static int submit(PDECODE_UNIT unit) {
-    if (unit->fullLength <= 0 || unit->fullLength > 16 * 1024 * 1024) return DR_NEED_IDR;
-    bool attached; auto e = env(attached);
-    auto bytes = e->NewByteArray(unit->fullLength); int offset = 0;
-    if (!bytes) { if (e->ExceptionCheck()) e->ExceptionClear(); detach(attached); return DR_NEED_IDR; }
-    for (auto p = unit->bufferList; p; p = p->next) {
-        if (p->length < 0 || p->length > unit->fullLength - offset) { e->DeleteLocalRef(bytes); detach(attached); return DR_NEED_IDR; }
-        e->SetByteArrayRegion(bytes, offset, p->length, (jbyte*)p->data); offset += p->length;
+    const size_t maxFrame = 16 * 1024 * 1024;
+    if (unit->fullLength <= 0 || static_cast<size_t>(unit->fullLength) > maxFrame) return DR_NEED_IDR;
+    auto e = threadEnv();
+    const size_t length = static_cast<size_t>(unit->fullLength);
+    if (!videoFrameDirect || length > videoFrameBuf.size()) {
+        size_t capacity = std::min(maxFrame, std::max(length, std::max<size_t>(256 * 1024, videoFrameBuf.size() * 2)));
+        releaseVideoFrameBuffer(e);
+        videoFrameBuf.resize(capacity);
+        jobject local = e->NewDirectByteBuffer(videoFrameBuf.data(), static_cast<jlong>(capacity));
+        if (!local) { if (e->ExceptionCheck()) e->ExceptionClear(); releaseVideoFrameBuffer(e); return DR_NEED_IDR; }
+        videoFrameDirect = e->NewGlobalRef(local);
+        e->DeleteLocalRef(local);
+        if (!videoFrameDirect) { releaseVideoFrameBuffer(e); return DR_NEED_IDR; }
     }
-    bool ok = e->CallBooleanMethod(owner, frameMethod, bytes, (jlong)unit->presentationTimeUs,
+    size_t offset = 0;
+    for (auto p = unit->bufferList; p; p = p->next) {
+        if (p->length < 0 || static_cast<size_t>(p->length) > length - offset) return DR_NEED_IDR;
+        memcpy(videoFrameBuf.data() + offset, p->data, p->length); offset += p->length;
+    }
+    bool ok = e->CallBooleanMethod(owner, frameBufMethod, videoFrameDirect, (jint)length, (jlong)unit->presentationTimeUs,
         unit->frameNumber, unit->frameType == FRAME_TYPE_IDR);
     if (e->ExceptionCheck()) { e->ExceptionClear(); ok = false; }
-    e->DeleteLocalRef(bytes); detach(attached); return ok ? DR_OK : DR_NEED_IDR;
+    return ok ? DR_OK : DR_NEED_IDR;
 }
 static void stageStarting(int stage) { event(0, stage, 0); }
 static void stageFailed(int stage, int code) { event(1, stage, code); }
@@ -92,7 +121,7 @@ static void silentLog(const char* format, ...) {
     if (strcmp(format, "IDR frame request sent\n") == 0) ++idrRequestsSent;
 }
 static int audioInit(int, const POPUS_MULTISTREAM_CONFIGURATION config, void*, int) {
-    bool attached; auto e = env(attached);
+    auto e = threadEnv();
     auto mapping = e->NewByteArray(config->channelCount);
     if (mapping) {
         e->SetByteArrayRegion(mapping, 0, config->channelCount, (jbyte*)config->mapping);
@@ -101,12 +130,12 @@ static int audioInit(int, const POPUS_MULTISTREAM_CONFIGURATION config, void*, i
         e->DeleteLocalRef(mapping);
     }
     if (e->ExceptionCheck()) e->ExceptionClear();
-    detach(attached); return 0; // Audio failure never tears down video; disabled audio still decrypts.
+    return 0; // Audio failure never tears down video; disabled audio still decrypts.
 }
 static void audioData(char* data, int length) {
     ++audioPackets;
-    if (length <= 0 || length > 65536) return;
-    bool attached; auto e = env(attached);
+    if (!audioEnabled.load(std::memory_order_relaxed) || length <= 0 || length > 65536) return;
+    auto e = threadEnv();
     auto bytes = e->NewByteArray(length);
     if (bytes) {
         e->SetByteArrayRegion(bytes, 0, length, (jbyte*)data);
@@ -114,11 +143,14 @@ static void audioData(char* data, int length) {
         e->DeleteLocalRef(bytes);
     }
     if (e->ExceptionCheck()) e->ExceptionClear();
-    detach(attached);
 }
 static std::string str(JNIEnv* e, jstring s) { const char* p = e->GetStringUTFChars(s, nullptr); std::string r(p); e->ReleaseStringUTFChars(s, p); return r; }
 static void fail(JNIEnv* e, const char* message) { auto c = e->FindClass("java/io/IOException"); e->ThrowNew(c, message); e->DeleteLocalRef(c); }
-extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* v, void*) { vm = v; return JNI_VERSION_1_6; }
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* v, void*) {
+    vm = v;
+    pthread_key_create(&jniDetachKey, [](void* attached) { if (attached && vm) vm->DetachCurrentThread(); });
+    return JNI_VERSION_1_6;
+}
 #define JNI(name) extern "C" JNIEXPORT
 JNI(identity) jobjectArray JNICALL Java_me_rerere_stream_StreamNative_identity(JNIEnv* e, jobject) {
     EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr); EVP_PKEY* key = nullptr;
@@ -144,6 +176,69 @@ JNI(identity) jobjectArray JNICALL Java_me_rerere_stream_StreamNative_identity(J
     } else fail(e, "Identity generation failed");
     BIO_free(c); BIO_free(k); X509_free(cert); EVP_PKEY_free(key); EVP_PKEY_CTX_free(ctx); return result;
 }
+// One TLS client context for every request to the computer: the identity is parsed once, and the
+// sessions it has seen are kept per pinned certificate, so a request after the first resumes the
+// session (fewer round trips and no new key exchange). The certificate pin is checked on every
+// connection, resumed or not.
+static std::mutex tlsMutex;
+static SSL_CTX* tlsContext = nullptr;
+static std::array<unsigned char, 32> tlsIdentityDigest{};
+static std::unordered_map<std::string, SSL_SESSION*> tlsSessions;
+static int pinIndex() {
+    static int index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    return index;
+}
+static void clearTlsSessionsLocked() {
+    for (auto& entry : tlsSessions) SSL_SESSION_free(entry.second);
+    tlsSessions.clear();
+}
+static int onNewTlsSession(SSL* ssl, SSL_SESSION* session) {
+    auto* pin = static_cast<std::string*>(SSL_get_ex_data(ssl, pinIndex()));
+    if (!pin || pin->empty()) return 0;
+    std::lock_guard<std::mutex> lock(tlsMutex);
+    if (tlsSessions.size() >= 16 && !tlsSessions.count(*pin)) clearTlsSessionsLocked();
+    auto& slot = tlsSessions[*pin];
+    if (slot) SSL_SESSION_free(slot);
+    slot = session; // returning 1 hands ownership of the session to us
+    return 1;
+}
+static void evictTlsSession(const std::string& pin) {
+    std::lock_guard<std::mutex> lock(tlsMutex);
+    auto found = tlsSessions.find(pin);
+    if (found != tlsSessions.end()) { SSL_SESSION_free(found->second); tlsSessions.erase(found); }
+}
+// The caller owns one reference to the returned context; null when the identity is unusable.
+static SSL_CTX* acquireTlsContext(const std::string& certPem, const std::string& keyPem) {
+    std::array<unsigned char, 32> digest{};
+    {
+        EVP_MD_CTX* md = EVP_MD_CTX_new(); unsigned int n = 0;
+        if (md && EVP_DigestInit_ex(md, EVP_sha256(), nullptr) == 1) {
+            EVP_DigestUpdate(md, certPem.data(), certPem.size());
+            EVP_DigestUpdate(md, "\0", 1);
+            EVP_DigestUpdate(md, keyPem.data(), keyPem.size());
+            EVP_DigestFinal_ex(md, digest.data(), &n);
+        }
+        EVP_MD_CTX_free(md);
+    }
+    std::lock_guard<std::mutex> lock(tlsMutex);
+    if (tlsContext && digest == tlsIdentityDigest) { SSL_CTX_up_ref(tlsContext); return tlsContext; }
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return nullptr;
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION); SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+    SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
+    BIO* cb = BIO_new_mem_buf(certPem.data(), certPem.size()); BIO* kb = BIO_new_mem_buf(keyPem.data(), keyPem.size());
+    X509* cert = PEM_read_bio_X509(cb, nullptr, nullptr, nullptr); EVP_PKEY* key = PEM_read_bio_PrivateKey(kb, nullptr, nullptr, nullptr);
+    bool ok = cert && key && SSL_CTX_use_certificate(ctx, cert) == 1 && SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_check_private_key(ctx) == 1;
+    X509_free(cert); EVP_PKEY_free(key); BIO_free(cb); BIO_free(kb);
+    if (!ok) { SSL_CTX_free(ctx); return nullptr; }
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
+    SSL_CTX_sess_set_new_cb(ctx, onNewTlsSession);
+    clearTlsSessionsLocked();
+    if (tlsContext) SSL_CTX_free(tlsContext);
+    tlsContext = ctx; tlsIdentityDigest = digest;
+    SSL_CTX_up_ref(ctx);
+    return ctx;
+}
 JNI(http) jbyteArray JNICALL Java_me_rerere_stream_StreamNative_http(JNIEnv* e, jobject, jint fd,
     jstring certificate, jstring privateKey, jstring pinString, jbyteArray request, jint timeout) {
     auto pin = str(e, pinString); SSL_CTX* ctx = nullptr; SSL* ssl = nullptr;
@@ -151,8 +246,10 @@ JNI(http) jbyteArray JNICALL Java_me_rerere_stream_StreamNative_http(JNIEnv* e, 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     auto wait = [&](short events) {
-        while (std::chrono::steady_clock::now() < deadline) {
-            pollfd p{fd, events, 0}; int r = poll(&p, 1, 50);
+        for (;;) {
+            auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+            if (remaining <= 0) break;
+            pollfd p{fd, events, 0}; int r = poll(&p, 1, (int)std::min<long long>(50, remaining));
             if (r > 0) return !(p.revents & POLLNVAL);
             if (r < 0 && errno != EINTR) return false;
         } return false;
@@ -162,20 +259,24 @@ JNI(http) jbyteArray JNICALL Java_me_rerere_stream_StreamNative_http(JNIEnv* e, 
         return code == SSL_ERROR_WANT_READ ? wait(POLLIN) : code == SSL_ERROR_WANT_WRITE && wait(POLLOUT);
     };
     if (!pin.empty()) {
-        ctx = SSL_CTX_new(TLS_client_method());
-        if (!ctx) error = "TLS initialization failed";
-        if (!error) {
-            SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION); SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
-            SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
+        {
             auto cp = str(e, certificate), kp = str(e, privateKey);
-            BIO* cb = BIO_new_mem_buf(cp.data(), cp.size()); BIO* kb = BIO_new_mem_buf(kp.data(), kp.size());
-            X509* cert = PEM_read_bio_X509(cb, nullptr, nullptr, nullptr); EVP_PKEY* key = PEM_read_bio_PrivateKey(kb, nullptr, nullptr, nullptr);
-            bool ok = cert && key && SSL_CTX_use_certificate(ctx, cert) == 1 && SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_check_private_key(ctx) == 1;
-            OPENSSL_cleanse(kp.data(), kp.size()); X509_free(cert); EVP_PKEY_free(key); BIO_free(cb); BIO_free(kb);
-            if (!ok) error = "TLS identity failed";
+            ctx = acquireTlsContext(cp, kp);
+            OPENSSL_cleanse(kp.data(), kp.size());
         }
+        if (!ctx) error = "TLS identity failed";
         if (!error) {
             ssl = SSL_new(ctx); if (!ssl || SSL_set_fd(ssl, fd) != 1) error = "TLS socket failed";
+        }
+        if (!error) {
+            SSL_set_ex_data(ssl, pinIndex(), &pin);
+            SSL_SESSION* previous = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(tlsMutex);
+                auto found = tlsSessions.find(pin);
+                if (found != tlsSessions.end()) { previous = found->second; SSL_SESSION_up_ref(previous); }
+            }
+            if (previous) { SSL_set_session(ssl, previous); SSL_SESSION_free(previous); }
         }
         if (!error) { int r; while ((r = SSL_connect(ssl)) != 1) { if (!tlsWait(r)) { error = "TLS handshake failed"; break; } } }
         if (!error) {
@@ -184,7 +285,7 @@ JNI(http) jbyteArray JNICALL Java_me_rerere_stream_StreamNative_http(JNIEnv* e, 
             unsigned char expected[32]{};
             for (int i = 0; ok && i < 32; ++i) { unsigned int b; ok = sscanf(pin.c_str() + i * 2, "%2x", &b) == 1; expected[i] = b; }
             X509_free(peer);
-            if (!ok || CRYPTO_memcmp(expected, digest, 32)) error = "CERTIFICATE_MISMATCH";
+            if (!ok || CRYPTO_memcmp(expected, digest, 32)) { error = "CERTIFICATE_MISMATCH"; evictTlsSession(pin); }
         }
     }
     std::vector<unsigned char> req(e->GetArrayLength(request)); e->GetByteArrayRegion(request, 0, req.size(), (jbyte*)req.data());
@@ -204,6 +305,7 @@ JNI(http) jbyteArray JNICALL Java_me_rerere_stream_StreamNative_http(JNIEnv* e, 
         } else if (r == 0 && (!ssl || SSL_get_error(ssl, r) == SSL_ERROR_ZERO_RETURN)) break;
         else if (!(ssl ? tlsWait(r) : (errno == EAGAIN || errno == EINTR) && wait(POLLIN))) { error = "HTTP read failed"; break; }
     }
+    if (ssl) SSL_set_ex_data(ssl, pinIndex(), nullptr);
     SSL_free(ssl); SSL_CTX_free(ctx); close(fd);
     if (error) { fail(e, error); return nullptr; }
     auto bytes = e->NewByteArray(result.size()); e->SetByteArrayRegion(bytes, 0, result.size(), (jbyte*)result.data()); return bytes;
@@ -217,7 +319,7 @@ JNI(run) jint JNICALL Java_me_rerere_stream_StreamNative_run(JNIEnv* e, jobject,
     owner = e->NewGlobalRef(session); auto cls = e->GetObjectClass(session);
     openMethod = e->GetMethodID(cls, "openTcp", "(I)I"); openUdpMethod = e->GetMethodID(cls, "openUdp", "(I)I");
     setupMethod = e->GetMethodID(cls, "setupDecoder", "(IIII)Z");
-    frameMethod = e->GetMethodID(cls, "submitFrame", "([BJIZ)Z"); eventMethod = e->GetMethodID(cls, "nativeEvent", "(III)V");
+    frameBufMethod = e->GetMethodID(cls, "submitFrameBuffer", "(Ljava/nio/ByteBuffer;IJIZ)Z"); eventMethod = e->GetMethodID(cls, "nativeEvent", "(III)V");
     stoppedMethod = e->GetMethodID(cls, "waitForStop", "()V");
     audioSetupMethod = e->GetMethodID(cls, "setupAudio", "(IIIII[B)V");
     audioDataMethod = e->GetMethodID(cls, "submitAudio", "([B)V");
@@ -248,7 +350,12 @@ JNI(run) jint JNICALL Java_me_rerere_stream_StreamNative_run(JNIEnv* e, jobject,
     { std::lock_guard<std::mutex> lock(inputMutex); acceptingInput = false; }
     publishReceived(e);
     OPENSSL_cleanse(config.remoteInputAesKey, 16);
+    releaseVideoFrameBuffer(e);
+    audioEnabled.store(false, std::memory_order_relaxed);
     e->DeleteGlobalRef(owner); owner = nullptr; return r;
+}
+JNI(setAudioEnabled) void JNICALL Java_me_rerere_stream_StreamNative_setAudioEnabled(JNIEnv*, jobject, jboolean enabled) {
+    audioEnabled.store(enabled != JNI_FALSE, std::memory_order_relaxed);
 }
 JNI(interrupt) void JNICALL Java_me_rerere_stream_StreamNative_interrupt(JNIEnv*, jobject) { LiInterruptConnection(); }
 JNI(idr) void JNICALL Java_me_rerere_stream_StreamNative_idr(JNIEnv*, jobject) {
@@ -333,4 +440,32 @@ JNI(shutdownFd) void JNICALL Java_me_rerere_stream_StreamNative_shutdownFd(JNIEn
 }
 JNI(closeFd) void JNICALL Java_me_rerere_stream_StreamNative_closeFd(JNIEnv*, jobject, jint fd) {
     if (fd >= 0) close(fd);
+}
+JNI(sendDatagramDirect) jint JNICALL Java_me_rerere_stream_StreamNative_sendDatagramDirect(JNIEnv* e, jobject,
+    jint fd, jobject buffer, jint offset, jint length, jboolean nonBlocking) {
+    if (fd < 0 || !buffer || offset < 0 || length < 0 || length > 2048) return -1;
+    auto* base = static_cast<char*>(e->GetDirectBufferAddress(buffer));
+    jlong capacity = e->GetDirectBufferCapacity(buffer);
+    if (!base || capacity < 0 || static_cast<jlong>(offset) + length > capacity) return -1;
+    int flags = MSG_NOSIGNAL | (nonBlocking ? MSG_DONTWAIT : 0);
+    ssize_t r;
+    do {
+        r = send(fd, base + offset, (size_t)length, flags);
+    } while (r < 0 && errno == EINTR);
+    if (r >= 0) return (jint)r;
+    if (nonBlocking && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return -1;
+}
+JNI(recvDatagramDirect) jint JNICALL Java_me_rerere_stream_StreamNative_recvDatagramDirect(JNIEnv* e, jobject,
+    jint fd, jobject buffer, jint maxLength) {
+    if (fd < 0 || !buffer || maxLength <= 0) return -1;
+    auto* base = static_cast<char*>(e->GetDirectBufferAddress(buffer));
+    jlong capacity = e->GetDirectBufferCapacity(buffer);
+    if (!base || capacity <= 0) return -1;
+    size_t cap = (size_t)std::min<jlong>(std::min<jlong>(maxLength, capacity), 2048);
+    ssize_t r;
+    do {
+        r = recv(fd, base, cap, 0);
+    } while (r < 0 && errno == EINTR);
+    return r > 0 ? (jint)r : -1;
 }

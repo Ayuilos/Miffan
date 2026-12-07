@@ -310,6 +310,12 @@ private class VideoPlacement {
     private var shownWidth = 0f
     private var shownHeight = 0f
     private var topLeft = Offset.Zero
+    private var appliedView: java.lang.ref.WeakReference<TextureView>? = null
+    private var appliedViewWidth = 0
+    private var appliedViewHeight = 0
+    private var appliedWidth = 0f
+    private var appliedHeight = 0f
+    private var appliedTopLeft = Offset.Unspecified
 
     fun set(width: Float, height: Float, topLeft: Offset) {
         shownWidth = width
@@ -320,6 +326,12 @@ private class VideoPlacement {
     /** A TextureView stretches its buffer over the whole view; this scales it back to the picture's rectangle. */
     fun apply(view: TextureView) {
         if (view.width == 0 || view.height == 0 || shownWidth <= 0f || shownHeight <= 0f) return
+        // The same placement again (the page recomposed, nothing moved) costs the view a transform pass.
+        if (appliedView?.get() === view && view.width == appliedViewWidth && view.height == appliedViewHeight && shownWidth == appliedWidth &&
+            shownHeight == appliedHeight && topLeft == appliedTopLeft) return
+        appliedView = java.lang.ref.WeakReference(view)
+        appliedViewWidth = view.width; appliedViewHeight = view.height
+        appliedWidth = shownWidth; appliedHeight = shownHeight; appliedTopLeft = topLeft
         matrix.setScale(shownWidth / view.width, shownHeight / view.height)
         matrix.postTranslate(topLeft.x, topLeft.y)
         view.setTransform(matrix)

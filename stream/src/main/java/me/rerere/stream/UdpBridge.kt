@@ -1,6 +1,7 @@
 package me.rerere.stream
 
 import java.io.Closeable
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantReadWriteLock
@@ -11,6 +12,11 @@ internal interface DatagramPairOps {
     fun recv(fd: Int, buffer: ByteArray): Int
     fun shutdown(fd: Int)
     fun close(fd: Int)
+
+    /** Whether [sendDirect] and [recvDirect] work: datagrams then pass through a direct buffer, one copy fewer. */
+    fun supportsDirect(): Boolean = false
+    fun sendDirect(fd: Int, buffer: ByteBuffer, offset: Int, length: Int, nonBlocking: Boolean): Int = -1
+    fun recvDirect(fd: Int, buffer: ByteBuffer, maxLength: Int): Int = -1
 }
 
 internal object NativeDatagramPairOps : DatagramPairOps {
@@ -20,6 +26,10 @@ internal object NativeDatagramPairOps : DatagramPairOps {
     override fun recv(fd: Int, buffer: ByteArray): Int = StreamNative.recvDatagram(fd, buffer)
     override fun shutdown(fd: Int) = StreamNative.shutdownFd(fd)
     override fun close(fd: Int) = StreamNative.closeFd(fd)
+    override fun supportsDirect(): Boolean = true
+    override fun sendDirect(fd: Int, buffer: ByteBuffer, offset: Int, length: Int, nonBlocking: Boolean): Int =
+        StreamNative.sendDatagramDirect(fd, buffer, offset, length, nonBlocking)
+    override fun recvDirect(fd: Int, buffer: ByteBuffer, maxLength: Int): Int = StreamNative.recvDatagramDirect(fd, buffer, maxLength)
 }
 
 /**
@@ -33,6 +43,7 @@ internal class UdpBridge(
     private val closed = AtomicBoolean(false)
     private val channels = ConcurrentHashMap<Byte, Channel>()
     private val inboundThread: Thread
+    private val inboundDirect: ByteBuffer? = if (ops.supportsDirect()) ByteBuffer.allocateDirect(MAX_DATAGRAM_BYTES) else null
 
     private class Channel(
         val flow: Byte,
@@ -44,12 +55,19 @@ internal class UdpBridge(
         private val fdClosed = AtomicBoolean(false)
         @Volatile var worker: Thread? = null
 
-        fun deliverNonBlocking(buf: ByteArray, length: Int) {
+        /** [direct], when there is one, is the inbound thread's own buffer: the datagram is sent from it. */
+        fun deliverNonBlocking(buf: ByteArray, length: Int, direct: ByteBuffer?) {
             val read = lock.readLock()
             read.lock()
             try {
                 if (!closed.get()) {
-                    ops.send(bridgeFd, buf, 0, length, nonBlocking = true)
+                    if (direct != null) {
+                        direct.clear()
+                        direct.put(buf, 0, length)
+                        ops.sendDirect(bridgeFd, direct, 0, length, nonBlocking = true)
+                    } else {
+                        ops.send(bridgeFd, buf, 0, length, nonBlocking = true)
+                    }
                 }
             } finally {
                 read.unlock()
@@ -101,7 +119,7 @@ internal class UdpBridge(
                         return@Thread
                     }
                     if (n == 0) continue
-                    channels[flowOut[0]]?.deliverNonBlocking(buf, n)
+                    channels[flowOut[0]]?.deliverNonBlocking(buf, n, inboundDirect)
                 }
             } finally {
                 if (closed.get()) resetChannels()
@@ -128,9 +146,12 @@ internal class UdpBridge(
 
         val worker = Thread({
             val buf = ByteArray(MAX_DATAGRAM_BYTES)
+            val direct = if (ops.supportsDirect()) ByteBuffer.allocateDirect(MAX_DATAGRAM_BYTES) else null
             try {
                 while (!closed.get() && !ch.closed.get()) {
-                    val n = ops.recv(bridgeFd, buf)
+                    val n = if (direct != null) {
+                        ops.recvDirect(bridgeFd, direct, MAX_DATAGRAM_BYTES).also { direct.clear(); if (it > 0) direct.get(buf, 0, it) }
+                    } else ops.recv(bridgeFd, buf)
                     if (n <= 0) break
                     if (!transport.send(flow, buf, 0, n)) break
                 }
