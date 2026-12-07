@@ -26,7 +26,7 @@
 #   miffan window probe|list|focus|resize|shots|serve|locate|authorize|install-extension|uninstall-extension|revoke
 #                           one window of a Linux desktop on the phone (niri, KDE, GNOME, X11), video and input
 
-MIFFAN_HELPER_VERSION=53
+MIFFAN_HELPER_VERSION=56
 MIFFAN_CUA_MIN_VERSION=0.34.0
 
 set -u
@@ -191,6 +191,75 @@ utf8_ctype() {
 # Sunshine posts keys with modifier flags only, and macOS matches Control+arrow system shortcuts
 # only with the fn flag a real arrow key carries, so these go through cua-driver's daemon (which
 # holds the Accessibility grant) with fn added. Exit 127 when cua-driver is missing.
+# Modern cua-driver releases no longer install a LaunchAgent; when the daemon is not running yet,
+# one-shot CLI calls fail while `cua-driver mcp` auto-launches CuaDriver.app with its own TCC
+# identity and keeps the daemon running for subsequent fast-path CLI calls.
+mac_shortcut_mcp_talk() {
+    exec 3<>"$1"
+    printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"miffan","version":"1.0"}}}\n' >&3
+    ms_step=1
+    ms_status=1
+    while IFS= read -r ms_line; do
+        case "$ms_step:$ms_line" in
+            1:*'"id":1,'*|1:*'"id":1}'*|1:*'"id": 1,'*|1:*'"id": 1}'*)
+                case "$ms_line" in
+                    *'"result":'*)
+                        printf '{"jsonrpc":"2.0","method":"notifications/initialized"}\n' >&3
+                        printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hotkey","arguments":%s}}\n' "$2" >&3
+                        ms_step=2
+                        ;;
+                    *)
+                        printf '%s\n' "$ms_line" >&2
+                        break
+                        ;;
+                esac
+                ;;
+            2:*'"id":2,'*|2:*'"id":2}'*|2:*'"id": 2,'*|2:*'"id": 2}'*)
+                case "$ms_line" in
+                    *'"isError":true'*|*'"isError": true'*)
+                        printf '%s\n' "$ms_line" >&2
+                        ;;
+                    *'"result":'*)
+                        ms_status=0
+                        ;;
+                    *)
+                        printf '%s\n' "$ms_line" >&2
+                        ;;
+                esac
+                break
+                ;;
+        esac
+    done
+    exec 3>&-
+    return "$ms_status"
+}
+
+mac_shortcut_mcp() {
+    ms_dir=$(mktemp -d "${TMPDIR:-/tmp}/miffan-hotkey.XXXXXX") || return 1
+    ms_fifo="$ms_dir/in"
+    ms_errfile="$ms_dir/err"
+    if ! mkfifo "$ms_fifo" 2>/dev/null; then
+        rm -rf "$ms_dir"
+        return 1
+    fi
+    "$1" mcp < "$ms_fifo" 2>"$ms_errfile" | mac_shortcut_mcp_talk "$ms_fifo" "$2"
+    ms_rc=$?
+    if [ "$ms_rc" -ne 0 ] && [ -s "$ms_errfile" ]; then
+        cat "$ms_errfile" >&2
+    fi
+    rm -rf "$ms_dir"
+    return "$ms_rc"
+}
+
+mac_mission_control() {
+    mc_open=$(command -v open 2>/dev/null) || return 1
+    case "$1" in
+        mission-control) "$mc_open" -g -n -W -b com.apple.exposelauncher >/dev/null 2>&1 ;;
+        app-windows) "$mc_open" -g -n -W -b com.apple.exposelauncher --args 2 >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+
 mac_shortcut() {
     case "$1" in
         desktop-left) key=left ;; desktop-right) key=right ;;
@@ -198,8 +267,19 @@ mac_shortcut() {
         *) echo "usage: miffan mac-shortcut desktop-left|desktop-right|mission-control|app-windows" >&2; return 2 ;;
     esac
     [ "$(os)" = macos ] || { echo "mac-shortcut is only for macOS" >&2; return 2; }
+    if [ "$1" = mission-control ] || [ "$1" = app-windows ]; then
+        mac_mission_control "$1" && return 0
+    fi
     cua=$(cua_path) || { echo "cua-driver not found" >&2; return 127; }
-    "$cua" hotkey "{\"scope\":\"desktop\",\"keys\":[\"ctrl\",\"fn\",\"$key\"]}" >/dev/null
+    payload="{\"scope\":\"desktop\",\"keys\":[\"ctrl\",\"fn\",\"$key\"]}"
+    if err=$("$cua" hotkey "$payload" 2>&1 >/dev/null); then
+        return 0
+    fi
+    if mac_shortcut_mcp "$cua" "$payload"; then
+        return 0
+    fi
+    [ -z "$err" ] || printf '%s\n' "$err" >&2
+    return 1
 }
 
 # The screen page over a relay shows still pictures instead of a stream (snapshot mode). `snapshot serve`

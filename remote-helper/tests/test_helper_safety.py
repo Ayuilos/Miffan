@@ -295,11 +295,55 @@ with tempfile.TemporaryDirectory(prefix="cua-helper-") as tmp:
     assert cua(LANG="en_US.UTF-8") == "||en_US.UTF-8"
     print("PASS: cua-driver gets a UTF-8 character type from SSH's C locale")
 
-# `miffan mac-shortcut` presses Control+fn+arrow through cua-driver, and reports a missing driver.
+# `miffan mac-shortcut` triggers Mission Control / App Windows natively via LaunchServices (`open`)
+# when available (avoiding cua-driver's cursor overlay and macOS Launch Constraints), uses
+# cua-driver (with `cua-driver mcp` fallback) for Space switching or fallback, and reports a
+# missing driver with exit 127.
 MAC_MOCK = r'''#!/bin/sh
 case "$(basename "$0")" in
     uname) [ "${1:-}" = -s ] && echo Darwin || echo arm64 ;;
-    cua-driver) printf '%s\n' "$*" > "$HOME/cua-args" ;;
+    open)
+        printf 'open:%s\n' "$*" > "$HOME/open-args"
+        [ -n "${FIXTURE_OPEN_FAIL:-}" ] && exit 1
+        exit 0
+        ;;
+    cua-driver)
+        if [ "${1:-}" = hotkey ]; then
+            printf '%s\n' "$*" > "$HOME/cua-args"
+            if [ -n "${FIXTURE_NO_DAEMON:-}" ]; then
+                echo "Cua Driver daemon is not running" >&2
+                exit 1
+            fi
+            exit 0
+        fi
+        if [ "${1:-}" = mcp ]; then
+            : > "$HOME/mcp-log"
+            [ "${FIXTURE_MCP_MODE:-}" = crash ] && { echo "mcp crashed" >&2; exit 1; }
+            while IFS= read -r line; do
+                printf '%s\n' "$line" >> "$HOME/mcp-log"
+                case "$line" in
+                    *'"method":"initialize"'*)
+                        printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}\n'
+                        ;;
+                    *'"method":"tools/call"'*)
+                        case "${FIXTURE_MCP_MODE:-ok}" in
+                            tool_error)
+                                printf '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Accessibility denied"}],"isError":true}}\n'
+                                ;;
+                            rpc_error)
+                                printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"internal error"}}\n'
+                                ;;
+                            *)
+                                printf '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Pressed desktop hotkey"}],"isError":false}}\n'
+                                ;;
+                        esac
+                        ;;
+                esac
+            done
+            exit 0
+        fi
+        exit 2
+        ;;
 esac
 '''
 with tempfile.TemporaryDirectory(prefix="mac-shortcut-") as tmp:
@@ -309,19 +353,73 @@ with tempfile.TemporaryDirectory(prefix="mac-shortcut-") as tmp:
     (tools / "mock").write_text(MAC_MOCK)
     (tools / "mock").chmod(0o755)
     (tools / "uname").symlink_to(tools / "mock")
-    for name in ["sh", "basename", "printf", "cat"]:
+    for name in ["sh", "basename", "printf", "cat", "mktemp", "mkfifo", "rm"]:
         if shutil.which(name): (tools / name).symlink_to(shutil.which(name))
-    def shortcut(name):
-        env = dict(os.environ, HOME=str(root), PATH=str(tools))
+    def shortcut(name, **extra):
+        env = dict(os.environ, HOME=str(root), PATH=str(tools), **extra)
         return subprocess.run([shutil.which("sh"), str(HELPER), "mac-shortcut", name], text=True, capture_output=True, env=env, timeout=10)
+    # Without open or cua-driver, all shortcuts report missing driver (127).
+    assert shortcut("mission-control").returncode == 127
+    # With `open` present (even without cua-driver): mission-control/app-windows launch via LaunchServices.
+    (tools / "open").symlink_to(tools / "mock")
+    for name, expected_open in [
+        ("mission-control", "open:-g -n -W -b com.apple.exposelauncher"),
+        ("app-windows", "open:-g -n -W -b com.apple.exposelauncher --args 2"),
+    ]:
+        (root / "open-args").unlink(missing_ok=True)
+        result = shortcut(name)
+        assert result.returncode == 0, result.stderr
+        assert (root / "open-args").read_text().strip() == expected_open
     assert shortcut("desktop-left").returncode == 127
+    assert shortcut("desktop-right").returncode == 127
     (tools / "cua-driver").symlink_to(tools / "mock")
-    for name, key in [("desktop-left", "left"), ("desktop-right", "right"), ("mission-control", "up"), ("app-windows", "down")]:
+    # With both present: mission-control/app-windows use `open` (not cua-driver); desktop-left/right use cua-driver.
+    for name, expected_open in [
+        ("mission-control", "open:-g -n -W -b com.apple.exposelauncher"),
+        ("app-windows", "open:-g -n -W -b com.apple.exposelauncher --args 2"),
+    ]:
+        (root / "open-args").unlink(missing_ok=True)
+        (root / "cua-args").unlink(missing_ok=True)
+        result = shortcut(name)
+        assert result.returncode == 0, result.stderr
+        assert (root / "open-args").read_text().strip() == expected_open
+        assert not (root / "cua-args").exists()
+    for name, key in [("desktop-left", "left"), ("desktop-right", "right")]:
+        (root / "open-args").unlink(missing_ok=True)
+        (root / "cua-args").unlink(missing_ok=True)
+        (root / "mcp-log").unlink(missing_ok=True)
+        result = shortcut(name)
+        assert result.returncode == 0, result.stderr
+        assert not (root / "open-args").exists()
+        assert (root / "cua-args").read_text().strip() == 'hotkey {"scope":"desktop","keys":["ctrl","fn","%s"]}' % key
+        assert not (root / "mcp-log").exists()
+    # Fallback to cua-driver when `open` fails or is absent from PATH.
+    for name, key in [("mission-control", "up"), ("app-windows", "down")]:
+        (root / "cua-args").unlink(missing_ok=True)
+        result = shortcut(name, FIXTURE_OPEN_FAIL="1")
+        assert result.returncode == 0, result.stderr
+        assert (root / "cua-args").read_text().strip() == 'hotkey {"scope":"desktop","keys":["ctrl","fn","%s"]}' % key
+    (tools / "open").unlink()
+    for name, key in [("mission-control", "up"), ("app-windows", "down")]:
+        (root / "cua-args").unlink(missing_ok=True)
         result = shortcut(name)
         assert result.returncode == 0, result.stderr
         assert (root / "cua-args").read_text().strip() == 'hotkey {"scope":"desktop","keys":["ctrl","fn","%s"]}' % key
+    # Daemon not running: falls back to `cua-driver mcp` with initialize + notifications/initialized + tools/call.
+    for name, key in [("desktop-left", "left"), ("mission-control", "up")]:
+        (root / "mcp-log").unlink(missing_ok=True)
+        result = shortcut(name, FIXTURE_NO_DAEMON="1")
+        assert result.returncode == 0, result.stderr
+        messages = [json.loads(line) for line in (root / "mcp-log").read_text().splitlines() if line.strip()]
+        assert [m["method"] for m in messages] == ["initialize", "notifications/initialized", "tools/call"]
+        assert messages[2]["params"] == {"name": "hotkey", "arguments": {"scope": "desktop", "keys": ["ctrl", "fn", key]}}
+    # MCP tool error, JSON-RPC error, and immediate MCP crash all exit non-zero without hanging.
+    for mode in ("tool_error", "rpc_error", "crash"):
+        result = shortcut("app-windows", FIXTURE_NO_DAEMON="1", FIXTURE_MCP_MODE=mode)
+        assert result.returncode != 0, f"expected failure for mode={mode}"
+        assert result.stderr.strip(), f"expected diagnostic stderr for mode={mode}"
     assert shortcut("other").returncode == 2
-    print("PASS: Mac shortcuts press Control+fn+arrow through cua-driver; missing driver exits 127")
+    print("PASS: Mac shortcuts use LaunchServices Mission Control for expose/MC and cua-driver (with MCP fallback) for spaces; missing driver exits 127")
 
 # `miffan cua check-update` asks the driver afresh and prints its answer as one JSON line.
 CHECK_MOCK = r'''#!/bin/sh

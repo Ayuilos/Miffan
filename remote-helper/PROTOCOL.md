@@ -141,7 +141,7 @@ unpair 成功专用响应 `{removed:<非负数量>,restarted:<是否重新启动
 | `sunshine wake` | 无 / success/detail/display_asleep | 成功 0；失败 1 | 仅 macOS，`caffeinate -u -t 5` 后重查显示状态；不解锁屏幕 | `open` 的 `prepareStreamProbe` → `parseSunshineCommand`；显式命令也走 `sunshineCommand` |
 | `sunshine open-settings screen\|accessibility` | 无 / success/detail | 成功 0；失败 1 | 仅 macOS，打开相应隐私设置，有新设置 URL fallback；不改 TCC | `openSunshinePermissionSettings` → `sunshineCommand` → `parseSunshineCommand` |
 | `clip` | 原始 UTF-8 文本 / 工具输出（无 JSON 保证） | 无会话/工具 1；其余底层工具退出码 | 当前桌面 pbcopy/wl-copy/xclip/xsel 写剪贴板；Linux 工具输出重定向 | `writeStreamClipboard` → POSIX 仅检查退出码 |
-| `mac-shortcut desktop-left\|desktop-right\|mission-control\|app-windows` | 无 / stdout 丢弃 | 参数/非 Mac 2；无 driver 127；否则 driver 退出码 | macOS 可用且有权限的 driver；发送 Ctrl+fn+对应方向键 | `pressMacShortcut` → 只检查进程结果 |
+| `mac-shortcut desktop-left\|desktop-right\|mission-control\|app-windows` | 无 / stdout 丢弃 | 参数/非 Mac 2；无 driver 127；否则底层退出码 | macOS：`mission-control`/`app-windows` 优先经 LaunchServices 调用原生 `open -g -n -W -b com.apple.exposelauncher`（`app-windows` 附带 `--args 2`，不经过 `cua-driver`、无光标浮层），失败时回退 `cua-driver`；`desktop-left`/`desktop-right` 走 `cua-driver`（CLI 快速路径，守护进程未运行时回退经 `cua-driver mcp` 唤起 `CuaDriver.app`） | `pressMacShortcut` → 只检查进程结果 |
 
 未识别顶级/VNC/RDP/Sunshine 参数退出 2 并在 stderr 提示 usage。
 

@@ -17,10 +17,10 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteHelperVersionTest {
-    @Test fun `older helpers refresh while current POSIX 53 and Windows 23 stay installed`() {
+    @Test fun `older helpers refresh while current POSIX 56 and Windows 23 stay installed`() {
         for ((platform, installedVersion, refresh) in listOf(
-            Triple(RemotePlatform.POSIX, "52", true),
-            Triple(RemotePlatform.POSIX, "53", false),
+            Triple(RemotePlatform.POSIX, "55", true),
+            Triple(RemotePlatform.POSIX, "56", false),
             Triple(RemotePlatform.WINDOWS, "22", true),
             Triple(RemotePlatform.WINDOWS, "23", false),
         )) {
