@@ -26,7 +26,7 @@
 #   miffan window probe|list|focus|resize|shots|serve|locate|authorize|install-extension|uninstall-extension|revoke
 #                           one window of a Linux desktop on the phone (niri, KDE, GNOME, X11), video and input
 
-MIFFAN_HELPER_VERSION=57
+MIFFAN_HELPER_VERSION=58
 MIFFAN_CUA_MIN_VERSION=0.34.0
 
 set -u
@@ -6839,11 +6839,11 @@ space() {
 # Release binaries are pinned by version and SHA-256, taken from the release's SHA256SUMS when
 # relay-connector-v$MIFFAN_CONNECTOR_VERSION was published.
 
-MIFFAN_CONNECTOR_VERSION=1.4.0
-MIFFAN_CONNECTOR_SHA256_DARWIN_ARM64=051d313501b9b58d75de109d8728499989820ddb9bcb006434d4b959d938de0f
-MIFFAN_CONNECTOR_SHA256_DARWIN_AMD64=1fa93d078c8c9111a99d033bb0600f100b3166ef4a11a268796c94367fa19e21
-MIFFAN_CONNECTOR_SHA256_LINUX_AMD64=7d2819db9efcfa2d7f83057af7e500285be8ce5493a400108e93a1691fac2aa1
-MIFFAN_CONNECTOR_SHA256_LINUX_ARM64=353c2c914c2a22ee169b609d9ac6f78441f86a7270232e5e2bf6bb1582d5d416
+MIFFAN_CONNECTOR_VERSION=1.5.0
+MIFFAN_CONNECTOR_SHA256_DARWIN_ARM64=61a078ce7ccc109f2f54d4e8489af506e768c8a1691da40d929a1729d5395571
+MIFFAN_CONNECTOR_SHA256_DARWIN_AMD64=5a13adc33a17cc6b073a67e1eaf02712da6768ac80ad833a3d1ed27a1957f56b
+MIFFAN_CONNECTOR_SHA256_LINUX_AMD64=e6c83b202ba1c14321bf81f211d457fcc63c68599d3ca06c8b5ac69a6a95a881
+MIFFAN_CONNECTOR_SHA256_LINUX_ARM64=535238deb9254e6ad47abf93d27c8e5e950675bf4e94f736297194f725d8f73b
 # Download locations tried in order (same file names): official Cloudflare R2 mirror first, GitHub release as fallback.
 MIFFAN_CONNECTOR_MIRRORS="https://downloads.ayuilos.me/connector/v$MIFFAN_CONNECTOR_VERSION"
 MIFFAN_CONNECTOR_RELEASE_URL="https://github.com/Ayuilos/Miffan/releases/download/relay-connector-v$MIFFAN_CONNECTOR_VERSION"
