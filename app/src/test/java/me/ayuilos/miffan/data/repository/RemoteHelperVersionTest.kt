@@ -17,12 +17,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteHelperVersionTest {
-    @Test fun `older helpers refresh while current POSIX 58 and Windows 24 stay installed`() {
+    @Test fun `older helpers refresh while current POSIX 59 and Windows 25 stay installed`() {
         for ((platform, installedVersion, refresh) in listOf(
-            Triple(RemotePlatform.POSIX, "57", true),
-            Triple(RemotePlatform.POSIX, "58", false),
-            Triple(RemotePlatform.WINDOWS, "23", true),
-            Triple(RemotePlatform.WINDOWS, "24", false),
+            Triple(RemotePlatform.POSIX, "58", true),
+            Triple(RemotePlatform.POSIX, "59", false),
+            Triple(RemotePlatform.WINDOWS, "24", true),
+            Triple(RemotePlatform.WINDOWS, "25", false),
         )) {
             val fileName = if (platform == RemotePlatform.WINDOWS) "miffan.ps1" else "miffan.sh"
             val bytes = File(System.getProperty("remoteHelper.assets"), fileName).readBytes()

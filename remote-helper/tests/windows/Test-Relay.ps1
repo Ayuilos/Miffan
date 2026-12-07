@@ -31,8 +31,8 @@ $env:MIFFAN_CONNECTOR_FILE = ''
 $env:MIFFAN_CONNECTOR_SHA256 = ''
 try {
     Test 'the connector version and SHA-256 are pinned' {
-        Assert-Equal $script:RelayConnectorVersion '1.5.0' 'pinned version'
-        Assert-Equal (Get-RelayExpectedSha 'windows-amd64') '537701dcb5516b8cec8f9a32ccdd5201f61e4fde985c77af83d7fba60eb93293' 'pinned SHA-256'
+        Assert-Equal $script:RelayConnectorVersion '1.5.1' 'pinned version'
+        Assert-Equal (Get-RelayExpectedSha 'windows-amd64') '5aa6997a0a292d4545ecddb648b3904ae602a3d4de36c6e988a1ed1dd9a25601' 'pinned SHA-256'
         Assert-Equal (Get-RelayExpectedSha 'linux-amd64') '' 'unknown platform has no digest'
         $env:MIFFAN_CONNECTOR_SHA256 = 'ABCDEF'
         Assert-Equal (Get-RelayExpectedSha 'windows-amd64') 'abcdef' 'override is lower-cased'
@@ -51,15 +51,15 @@ try {
     Test 'download locations: official R2 mirror first, then GitHub release fallback' {
         $urls = @(Get-RelayDownloadUrls 'windows-amd64')
         Assert-Equal $urls.Count 2 'official mirror plus GitHub fallback'
-        Assert-Equal $urls[0] 'https://downloads.ayuilos.me/connector/v1.5.0/miffan-connector-windows-amd64.exe' 'official R2 URL'
-        Assert-Equal $urls[1] 'https://github.com/Ayuilos/Miffan/releases/download/relay-connector-v1.5.0/miffan-connector-windows-amd64.exe' 'GitHub fallback URL'
+        Assert-Equal $urls[0] 'https://downloads.ayuilos.me/connector/v1.5.1/miffan-connector-windows-amd64.exe' 'official R2 URL'
+        Assert-Equal $urls[1] 'https://github.com/Ayuilos/Miffan/releases/download/relay-connector-v1.5.1/miffan-connector-windows-amd64.exe' 'GitHub fallback URL'
         $saved = $script:RelayMirrors
         try {
             $script:RelayMirrors = @('https://mirror.example/connector/')
             $urls = @(Get-RelayDownloadUrls 'windows-amd64')
             Assert-Equal $urls.Count 2 'custom mirror plus GitHub fallback'
             Assert-Equal $urls[0] 'https://mirror.example/connector/miffan-connector-windows-amd64.exe' 'custom mirror first'
-            Assert-Equal $urls[1] 'https://github.com/Ayuilos/Miffan/releases/download/relay-connector-v1.5.0/miffan-connector-windows-amd64.exe' 'GitHub fallback second'
+            Assert-Equal $urls[1] 'https://github.com/Ayuilos/Miffan/releases/download/relay-connector-v1.5.1/miffan-connector-windows-amd64.exe' 'GitHub fallback second'
         } finally { $script:RelayMirrors = $saved }
     }
     Test 'status line merging' {

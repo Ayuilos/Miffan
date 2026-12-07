@@ -9,8 +9,8 @@
 # The release binary is pinned by version and SHA-256, taken from the release's SHA256SUMS when
 # relay-connector-v$RelayConnectorVersion was published.
 
-$script:RelayConnectorVersion = '1.5.0'
-$script:RelayConnectorSha256 = @{ 'windows-amd64' = '537701dcb5516b8cec8f9a32ccdd5201f61e4fde985c77af83d7fba60eb93293' }
+$script:RelayConnectorVersion = '1.5.1'
+$script:RelayConnectorSha256 = @{ 'windows-amd64' = '5aa6997a0a292d4545ecddb648b3904ae602a3d4de36c6e988a1ed1dd9a25601' }
 # Download locations tried in order (same file names): official Cloudflare R2 mirror first, GitHub release as fallback.
 $script:RelayMirrors = @('https://downloads.ayuilos.me/connector/v' + $script:RelayConnectorVersion)
 $script:RelayReleaseUrl = 'https://github.com/Ayuilos/Miffan/releases/download/relay-connector-v' + $script:RelayConnectorVersion
