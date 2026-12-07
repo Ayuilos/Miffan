@@ -112,4 +112,81 @@ class RemoteAddressFallbackTest {
             assertTrue(failure.toString(), failure != null && isRemoteNetworkFailure(failure))
         }
     }
+
+    private suspend fun slow(millis: Long, result: String): String { kotlinx.coroutines.delay(millis); return result }
+
+    @Test fun raceStartsTheNextAddressAfterTheStaggerAndClosesALateLoser() = runBlocking {
+        val started = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        val closed = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val t0 = System.nanoTime()
+        val result = raceRemoteAddresses(listOf("slow", "fast"), staggerMillis = 100L, close = { closed += it }) { address ->
+            started[address] = (System.nanoTime() - t0) / 1_000_000
+            if (address == "slow") slow(400, "slow") else slow(10, "fast")
+        }
+        assertEquals("fast", result)
+        assertTrue("second address started after the stagger: ${started["fast"]}", started["fast"]!! in 90..300)
+        // The slow one was cancelled before it could finish: nothing to close, and nothing was left running.
+        kotlinx.coroutines.delay(500)
+        assertEquals(emptyList<String>(), closed.toList())
+    }
+
+    @Test fun raceReleasesAResultThatArrivesAfterTheWinner() = runBlocking {
+        val closed = java.util.concurrent.CopyOnWriteArrayList<String>()
+        // Both finish together; whichever loses must still be closed rather than leaked.
+        val result = raceRemoteAddresses(listOf("a", "b"), staggerMillis = 0L, close = { closed += it }) { address ->
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { kotlinx.coroutines.delay(50) }
+            address
+        }
+        assertTrue(result == "a" || result == "b")
+        assertEquals(listOf(if (result == "a") "b" else "a"), closed.toList())
+    }
+
+    @Test fun raceStaggersEachAddressFromThePreviousOne() = runBlocking {
+        val started = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        val t0 = System.nanoTime()
+        val result = raceRemoteAddresses(listOf("a", "b", "c"), staggerMillis = 150L, close = { }) { address ->
+            started[address] = (System.nanoTime() - t0) / 1_000_000
+            if (address == "c") "c" else slow(2_000, address)
+        }
+        assertEquals("c", result)
+        assertTrue("b after one stagger: ${started["b"]}", started["b"]!! in 130..400)
+        assertTrue("c after two staggers, not one: ${started["c"]}", started["c"]!! >= 270)
+    }
+
+    @Test fun raceMovesOnAtOnceWhenTheFirstAddressFails() = runBlocking {
+        val t0 = System.nanoTime()
+        val result = raceRemoteAddresses(listOf("down", "up"), staggerMillis = 2_000L, close = { }) { address ->
+            if (address == "down") throw ConnectException("refused") else "up"
+        }
+        assertEquals("up", result)
+        assertTrue("did not wait for the stagger", (System.nanoTime() - t0) / 1_000_000 < 1_000)
+    }
+
+    @Test fun raceStopsAtOnceOnAFailureThatMustNotBeRetried() = runBlocking {
+        val failure = hostKeyFailure(JSchUnknownHostKeyException::class.java, "untrusted")
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val actual = runCatching {
+            raceRemoteAddresses(listOf("slow", "refused"), staggerMillis = 0L, close = { }) { address ->
+                if (address == "refused") throw failure
+                try { slow(5_000, "slow") } catch (e: CancellationException) { cancelled.set(true); throw e }
+            }
+        }.exceptionOrNull()
+        assertSame(failure, actual)
+        assertTrue(cancelled.get())
+    }
+
+    @Test fun raceReportsTheSameErrorAsSequentialFallbackWhenEveryAddressFails() = runBlocking {
+        val changed = RemoteConnectException("lan", hostKeyFailure(JSchChangedHostKeyException::class.java, "mismatch"))
+        val timeout = SocketTimeoutException("tailscale")
+        val actual = runCatching {
+            raceRemoteAddresses(listOf("lan", "tailscale"), staggerMillis = 10L, close = { }) { address ->
+                if (address == "lan") throw changed else throw timeout
+            }
+        }.exceptionOrNull()
+        assertSame(timeout, actual)
+        val onlyChanged = runCatching {
+            raceRemoteAddresses(listOf("lan", "lan2"), staggerMillis = 10L, close = { }) { throw changed }
+        }.exceptionOrNull()
+        assertSame(changed, onlyChanged)
+    }
 }

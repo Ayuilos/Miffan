@@ -51,7 +51,9 @@ class CronetRelayStreamTransport(
     private val engineLock = Any()
     private val warmupStarted = AtomicBoolean(false)
     private val quicHints = LinkedHashSet<Pair<String, Int>>()
-    @Volatile private var cachedEngine: Pair<Set<Pair<String, Int>>, ExperimentalCronetEngine>? = null
+    @Volatile private var cachedEngine: ManagedEngine? = null
+    /** Whether a live engine owns [QUIC_CACHE_DIR]: only one engine at a time may use the on-disk cache. */
+    private var diskCacheActive = false
     @Volatile private var gmsFailed = false
     @Volatile private var httpEngineFailed = false
 
@@ -90,7 +92,15 @@ class CronetRelayStreamTransport(
     }
 
     override fun get(url: String, headers: Map<String, String>, timeoutMillis: Int): RelayHttpResponse {
-        val engine = engineFor(url)
+        val managed = acquireEngine(url)
+        try {
+            return getWith(managed.engine, url, headers, timeoutMillis)
+        } finally {
+            releaseEngine(managed)
+        }
+    }
+
+    private fun getWith(engine: ExperimentalCronetEngine, url: String, headers: Map<String, String>, timeoutMillis: Int): RelayHttpResponse {
         val latch = CountDownLatch(1)
         val bodyOut = ByteArrayOutputStream()
         var status = 0
@@ -174,62 +184,107 @@ class CronetRelayStreamTransport(
         connectTimeoutMillis: Int,
         listener: RelayRawStreamListener,
     ): RelayRawStream {
-        val engine = engineFor(url)
-        val wrapper = CronetBidirectionalWrapper(connectTimeoutMillis, listener)
-        val builder = engine.newBidirectionalStreamBuilder(url, wrapper.callback, callbackExecutor)
-        builder.setHttpMethod("POST")
-        builder.addHeader("Content-Type", RELAY_STREAM_CONTENT_TYPE)
-        for ((k, v) in headers) {
-            if (!k.equals("Content-Type", ignoreCase = true)) {
-                builder.addHeader(k, v)
+        val managed = acquireEngine(url)
+        val wrapper = CronetBidirectionalWrapper(connectTimeoutMillis, listener, managed)
+        try {
+            val builder = managed.engine.newBidirectionalStreamBuilder(url, wrapper.callback, callbackExecutor)
+            builder.setHttpMethod("POST")
+            builder.addHeader("Content-Type", RELAY_STREAM_CONTENT_TYPE)
+            for ((k, v) in headers) {
+                if (!k.equals("Content-Type", ignoreCase = true)) {
+                    builder.addHeader(k, v)
+                }
             }
+            builder.delayRequestHeadersUntilFirstFlush(false)
+            val stream = builder.build()
+            wrapper.start(stream)
+        } catch (error: Throwable) {
+            wrapper.releaseEngineOnce()
+            throw error
         }
-        builder.delayRequestHeadersUntilFirstFlush(false)
-        val stream = builder.build()
-        wrapper.start(stream)
         return wrapper
     }
 
-    private fun engineFor(url: String): ExperimentalCronetEngine {
+    /** An engine and what is using it; one that a new relay host replaced ends when its last user does. */
+    private class ManagedEngine(
+        val engine: ExperimentalCronetEngine,
+        val usesDiskCache: Boolean,
+    ) {
+        val activeOps = AtomicInteger(0)
+        @Volatile var retired = false
+        val shutDown = AtomicBoolean(false)
+    }
+
+    /** The engine for [url]'s relay, counted as in use until [releaseEngine]. */
+    private fun acquireEngine(url: String): ManagedEngine {
         val hint = extractHttpsHint(url)
         synchronized(engineLock) {
             val added = hint != null && quicHints.add(hint)
             val current = cachedEngine
-            if (current != null && !added) return current.second
-
+            if (current != null && !added) {
+                current.activeOps.incrementAndGet()
+                return current
+            }
+            // A new relay host needs an engine with its QUIC hint. The old one stays up for the requests
+            // still on it, but is not leaked: it ends with its last user (at once, when it has none, which
+            // also frees the on-disk QUIC cache for the new engine).
+            if (current != null) {
+                current.retired = true
+                if (current.activeOps.get() == 0) shutdownEngine(current)
+            }
             val hintsSnapshot = LinkedHashSet(quicHints)
-            val built = buildEngineLocked(hintsSnapshot)
+            val built = buildEngineLocked(hintsSnapshot, wantDiskCache = !diskCacheActive)
                 ?: throw IOException("No native Cronet or HttpEngine QUIC provider available")
-            cachedEngine = hintsSnapshot to built
-            return built
+            val managed = ManagedEngine(built.first, built.second)
+            if (built.second) diskCacheActive = true
+            managed.activeOps.incrementAndGet()
+            cachedEngine = managed
+            return managed
         }
     }
 
-    private fun buildEngineLocked(hints: Set<Pair<String, Int>>): ExperimentalCronetEngine? {
+    private fun releaseEngine(managed: ManagedEngine) {
+        if (managed.activeOps.decrementAndGet() <= 0 && managed.retired) {
+            warmupExecutor.execute { synchronized(engineLock) { shutdownEngine(managed) } }
+        }
+    }
+
+    private fun shutdownEngine(managed: ManagedEngine) {
+        if (!managed.shutDown.compareAndSet(false, true)) return
+        runCatching { managed.engine.shutdown() }
+        if (managed.usesDiskCache) diskCacheActive = false
+    }
+
+    /** Builds an engine, with the on-disk QUIC cache (0-RTT after a restart) when [wantDiskCache] and it works. */
+    private fun buildEngineLocked(hints: Set<Pair<String, Int>>, wantDiskCache: Boolean): Pair<ExperimentalCronetEngine, Boolean>? {
+        fun attempt(build: (Boolean) -> ExperimentalCronetEngine?): Pair<ExperimentalCronetEngine, Boolean>? {
+            if (wantDiskCache) runCatching { build(true) }.getOrNull()?.let { return it to true }
+            return runCatching { build(false) }.getOrNull()?.let { it to false }
+        }
         installer.installedFile()?.let { soFile ->
-            runCatching { buildDownloadedNativeEngine(soFile, hints) }.getOrNull()?.let { return it }
+            attempt { disk -> buildDownloadedNativeEngine(soFile, hints, disk) }?.let { return it }
         }
         if (!gmsFailed) {
             enabledGmsProvider()?.let { provider ->
-                val engine = runCatching { buildFromProvider(provider, hints) }.getOrNull()
+                val engine = attempt { disk -> buildFromProvider(provider, hints, disk) }
                 if (engine != null) return engine
                 gmsFailed = true
             }
         }
         if (!httpEngineFailed) {
             enabledSystemHttpEngineProvider()?.let { provider ->
-                val engine = runCatching { buildFromProvider(provider, hints) }.getOrNull()
+                val engine = attempt { disk -> buildFromProvider(provider, hints, disk) }
                 if (engine != null) return engine
                 httpEngineFailed = true
             }
         }
         installer.ensureInstalled()?.let { soFile ->
-            return runCatching { buildDownloadedNativeEngine(soFile, hints) }.getOrNull()
+            return attempt { disk -> buildDownloadedNativeEngine(soFile, hints, disk) }
         }
         return null
     }
 
-    private fun buildDownloadedNativeEngine(soFile: File, hints: Set<Pair<String, Int>>): ExperimentalCronetEngine {
+    private fun buildDownloadedNativeEngine(soFile: File, hints: Set<Pair<String, Int>>, diskCache: Boolean): ExperimentalCronetEngine {
         // Construct NativeCronetEngineBuilderWithLibraryLoaderImpl directly rather than NativeCronetProvider.createBuilder(),
         // because NativeCronetProvider delegates to HttpEngineNativeProvider on Android 14+ and ignores setLibraryLoader.
         val implBuilder = NativeCronetEngineBuilderWithLibraryLoaderImpl(appContext)
@@ -239,22 +294,29 @@ class CronetRelayStreamTransport(
                 System.load(soFile.absolutePath)
             }
         })
-        configureBuilder(builder, hints)
+        configureBuilder(builder, hints, diskCache)
         return builder.build() as ExperimentalCronetEngine
     }
 
-    private fun buildFromProvider(provider: CronetProvider, hints: Set<Pair<String, Int>>): ExperimentalCronetEngine? {
+    private fun buildFromProvider(provider: CronetProvider, hints: Set<Pair<String, Int>>, diskCache: Boolean): ExperimentalCronetEngine? {
         val builder = provider.createBuilder()
-        configureBuilder(builder, hints)
+        configureBuilder(builder, hints, diskCache)
         val engine = builder.build()
         if (engine is ExperimentalCronetEngine) return engine
         runCatching { engine.shutdown() }
         return null
     }
 
-    private fun configureBuilder(builder: CronetEngine.Builder, hints: Set<Pair<String, Int>>) {
+    private fun configureBuilder(builder: CronetEngine.Builder, hints: Set<Pair<String, Int>>, diskCache: Boolean) {
         builder.enableQuic(true)
         builder.enableHttp2(true)
+        if (diskCache) {
+            // Only what QUIC needs to resume (server configs, so the next connection to a relay sends data
+            // in its first flight); no HTTP responses are cached.
+            val dir = File(appContext.cacheDir, QUIC_CACHE_DIR).apply { mkdirs() }
+            builder.setStoragePath(dir.absolutePath)
+            builder.enableHttpCache(CronetEngine.Builder.HTTP_CACHE_DISK_NO_HTTP, QUIC_CACHE_BYTES)
+        }
         for ((host, port) in hints) {
             builder.addQuicHint(host, port, port)
         }
@@ -286,8 +348,20 @@ class CronetRelayStreamTransport(
     private inner class CronetBidirectionalWrapper(
         private val connectTimeoutMillis: Int,
         private val listener: RelayRawStreamListener,
+        private val managed: ManagedEngine,
     ) : RelayRawStream {
-        private val sendLock = Any()
+        @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+        private val sendLock = java.lang.Object()
+        private val engineReleased = AtomicBoolean(false)
+
+        /** One outbound write at a time reuses this buffer; Cronet owns it until `onWriteCompleted`. */
+        private var writeBuf: ByteBuffer = ByteBuffer.allocateDirect(WRITE_BUFFER_BYTES)
+        /** Bytes of a read are handed to the listener from here (it consumes them before returning). */
+        private var readScratch = ByteArray(READ_BUFFER_BYTES)
+
+        fun releaseEngineOnce() {
+            if (engineReleased.compareAndSet(false, true)) this@CronetRelayStreamTransport.releaseEngine(managed)
+        }
         private val outbound = ArrayDeque<ByteArray>()
         private val queuedByteCount = AtomicLong(0L)
         private val finishOnce = AtomicBoolean(false)
@@ -319,7 +393,7 @@ class CronetRelayStreamTransport(
                 if (httpStatus == 200) {
                     listener.onOpen(this@CronetBidirectionalWrapper)
                 }
-                stream.read(ByteBuffer.allocateDirect(32 * 1024))
+                stream.read(ByteBuffer.allocateDirect(READ_BUFFER_BYTES))
             }
 
             override fun onReadCompleted(
@@ -331,8 +405,9 @@ class CronetRelayStreamTransport(
                 buffer.flip()
                 val n = buffer.remaining()
                 if (n > 0) {
-                    val bytes = ByteArray(n)
-                    buffer.get(bytes)
+                    if (n > readScratch.size) readScratch = ByteArray(n)
+                    val bytes = readScratch
+                    buffer.get(bytes, 0, n)
                     if (httpStatus == 200) {
                         listener.onBytes(this@CronetBidirectionalWrapper, bytes, 0, n)
                     } else {
@@ -356,6 +431,7 @@ class CronetRelayStreamTransport(
                     queuedByteCount.addAndGet(-inFlightSize.toLong())
                     inFlightSize = 0
                     inFlightWrite = false
+                    sendLock.notifyAll()
                     pumpWriteLocked()
                 }
             }
@@ -419,6 +495,17 @@ class CronetRelayStreamTransport(
 
         override fun queuedBytes(): Long = queuedByteCount.get().coerceAtLeast(0L)
 
+        override fun awaitQueueBelow(limitBytes: Long, timeoutMillis: Long) {
+            val endNanos = System.nanoTime() + timeoutMillis.coerceAtLeast(1L) * 1_000_000L
+            synchronized(sendLock) {
+                while (!terminated && !localClosing && !finishOnce.get() && queuedByteCount.get() > limitBytes) {
+                    val remainMs = (endNanos - System.nanoTime()) / 1_000_000L
+                    if (remainMs <= 0L) break
+                    sendLock.wait(remainMs)
+                }
+            }
+        }
+
         override fun close(code: Int, reason: String) {
             var cancelNow = false
             synchronized(sendLock) {
@@ -433,6 +520,7 @@ class CronetRelayStreamTransport(
                     }
                 }
                 if (terminated) cancelNow = true
+                sendLock.notifyAll()
             }
             if (cancelNow || !responseStarted.get()) {
                 runCatching { stream.cancel() }
@@ -447,29 +535,40 @@ class CronetRelayStreamTransport(
                 terminated = true
                 outbound.clear()
                 queuedByteCount.set(0L)
+                sendLock.notifyAll()
             }
+            releaseEngineOnce()
         }
 
         private fun pumpWriteLocked() {
             if (!streamReady || inFlightWrite || outbound.isEmpty() || terminated) return
-            val next = outbound.removeFirst()
+            // Everything queued that fits goes out in one write: a burst of small frames is one QUIC send.
+            val firstSize = outbound.first().size
+            if (firstSize > writeBuf.capacity()) writeBuf = ByteBuffer.allocateDirect(firstSize)
+            writeBuf.clear()
+            var total = 0
+            while (outbound.isNotEmpty() && outbound.first().size <= writeBuf.remaining()) {
+                val next = outbound.removeFirst()
+                writeBuf.put(next)
+                total += next.size
+            }
+            writeBuf.flip()
             val endOfStream = localClosing && outbound.isEmpty()
-            val buf = ByteBuffer.allocateDirect(next.size)
-            buf.put(next)
-            buf.flip()
             inFlightWrite = true
-            inFlightSize = next.size
+            inFlightSize = total
             runCatching {
-                stream.write(buf, endOfStream)
+                stream.write(writeBuf, endOfStream)
                 stream.flush()
             }.onFailure { err ->
                 queuedByteCount.addAndGet(-inFlightSize.toLong())
                 inFlightSize = 0
                 inFlightWrite = false
                 terminated = true
+                sendLock.notifyAll()
                 if (finishOnce.compareAndSet(false, true)) {
                     listener.onFailure(this, err)
                 }
+                releaseEngineOnce()
             }
         }
     }
@@ -478,5 +577,9 @@ class CronetRelayStreamTransport(
         private const val GMS_PROVIDER_NAME = "Google-Play-Services-Cronet-Provider"
         private const val MAX_UNARY_BODY_BYTES = 256 * 1024
         private const val MAX_ERROR_BODY_BYTES = 4096
+        private const val WRITE_BUFFER_BYTES = 128 * 1024
+        private const val READ_BUFFER_BYTES = 64 * 1024
+        private const val QUIC_CACHE_DIR = "miffan-cronet-quic"
+        private const val QUIC_CACHE_BYTES = 1024L * 1024
     }
 }

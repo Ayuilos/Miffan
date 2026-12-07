@@ -10,6 +10,16 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Whether [error] means the server was never reached. A proxy or VPN app on the phone may accept
@@ -63,4 +73,79 @@ suspend fun <A, T> tryRemoteAddresses(addresses: List<A>, connect: suspend (A) -
         }
     }
     throw failures.firstOrNull { !it.isHostKeyFailure() } ?: failures.first()
+}
+
+/**
+ * [tryRemoteAddresses] with the next address started [staggerMillis] after the previous one, or as
+ * soon as the previous one fails, instead of only after it fails (a dead address otherwise costs its
+ * whole connect timeout before a working one is tried). The first attempt to succeed wins; the others
+ * are cancelled, and a result that arrives meanwhile is released with [close]. A failure that must not
+ * be retried elsewhere (see [shouldTryNextRemoteAddress]) ends the race at once, and when every address
+ * fails the same error is reported as [tryRemoteAddresses] would.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+suspend fun <A, T> raceRemoteAddresses(
+    addresses: List<A>,
+    staggerMillis: Long = 250L,
+    close: suspend (T) -> Unit,
+    connect: suspend (A) -> T,
+): T {
+    require(addresses.isNotEmpty())
+    if (addresses.size == 1) return connect(addresses[0])
+    return coroutineScope {
+        val failures = arrayOfNulls<Exception>(addresses.size)
+        val settled = List(addresses.size) { CompletableDeferred<Unit>() }
+        // started[i]: address i's attempt has begun; the next one's stagger counts from there.
+        val started = List(addresses.size) { CompletableDeferred<Unit>() }
+        val winner = CompletableDeferred<T>()
+        val fatal = CompletableDeferred<Exception>()
+        val attempts = addresses.mapIndexed { index, address ->
+            async {
+                try {
+                    if (index > 0) {
+                        started[index - 1].await()
+                        // Real time, whatever dispatcher (or test scheduler) runs the caller: the stagger is network patience.
+                        withContext(Dispatchers.Default) { withTimeoutOrNull(staggerMillis) { settled[index - 1].await() } }
+                    }
+                    // The race may be over by the time this address's turn comes (an earlier one won, or failed
+                    // in a way that stops the search): then it is not tried at all.
+                    if (winner.isCompleted || fatal.isCompleted) return@async
+                    started[index].complete(Unit)
+                    val result = connect(address)
+                    if (!winner.complete(result)) withContext(NonCancellable) { close(result) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    if (shouldTryNextRemoteAddress(error)) failures[index] = error else fatal.complete(error)
+                } finally {
+                    started[index].complete(Unit)
+                    settled[index].complete(Unit)
+                }
+            }
+        }
+        val everyone = async { attempts.joinAll() }
+        var taken = false
+        try {
+            val won = select<Boolean> {
+                winner.onAwait { true }
+                fatal.onAwait { false }
+                everyone.onAwait { false }
+            }
+            if (won) {
+                taken = true
+                return@coroutineScope winner.getCompleted()
+            }
+        } finally {
+            attempts.forEach { it.cancel() }
+            everyone.cancel()
+            withContext(NonCancellable) {
+                attempts.joinAll()
+                // A result that arrived after the race ended in failure or cancellation is released.
+                if (!taken && winner.isCompleted) close(winner.getCompleted())
+            }
+        }
+        if (fatal.isCompleted) throw fatal.getCompleted()
+        val collected = failures.filterNotNull()
+        throw collected.firstOrNull { !it.isHostKeyFailure() } ?: collected.first()
+    }
 }

@@ -21,8 +21,14 @@ import me.rerere.workspace.relay.RelayIds
  * Keystore, never exportable. Connectors allow a phone by the key's [RelayIds.deviceId].
  */
 class RelayDeviceKeyStore {
-    @Synchronized
-    fun signer(): RelayDeviceSigner {
+    @Volatile private var cachedSigner: RelayDeviceSigner? = null
+
+    /** The key never changes once made, so Android Keystore is opened once, not on every connection. */
+    fun signer(): RelayDeviceSigner = cachedSigner ?: synchronized(this) {
+        cachedSigner ?: loadSigner().also { cachedSigner = it }
+    }
+
+    private fun loadSigner(): RelayDeviceSigner {
         val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
         if (!keyStore.containsAlias(ALIAS)) {
             KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, KEYSTORE).apply {

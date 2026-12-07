@@ -31,6 +31,8 @@ class CancellableSocketFactory(private val connectTimeoutMillis: Int) : com.jcra
         if (cancelled) socket.close()
         try {
             socket.connect(InetSocketAddress(host, port), connectTimeoutMillis)
+            // No Nagle delay: SSH writes small packets and waits for the answer to each.
+            runCatching { socket.tcpNoDelay = true }
             return socket
         } catch (error: Throwable) {
             runCatching { socket.close() }

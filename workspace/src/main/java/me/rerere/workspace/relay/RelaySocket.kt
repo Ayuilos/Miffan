@@ -35,7 +35,8 @@ import okio.ByteString.Companion.toByteString
  * [RelayTimings.graceMillis] after a `ping` closes the socket, which JSch sees as end of stream.
  */
 class RelaySocket private constructor(private val channel: RelayChannel, private val timings: RelayTimings) : Socket() {
-    private val incoming = LinkedBlockingQueue<ByteString>()
+    /** [ByteArray] (HTTP/3 frames), [ByteString] (WebSocket frames) or [EOF]. */
+    private val incoming = LinkedBlockingQueue<Any>()
     private val opened = CountDownLatch(1)
     private val failure = AtomicReference<IOException?>(null)
     @Volatile private var closed = false
@@ -53,26 +54,33 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
         fun sendText(text: String): Boolean
         fun sendBinary(bytes: ByteArray, offset: Int, len: Int): Boolean
         fun queueSize(): Long
+        /** Waits until the send queue is at most [limitBytes] deep, the session ends, or about [timeoutMillis] pass. */
+        fun awaitQueueBelow(limitBytes: Long, timeoutMillis: Long)
         fun close(code: Int, reason: String?)
     }
 
     private class WsWire(private val ws: WebSocket) : Wire {
+        fun isFor(other: WebSocket) = ws === other
         override fun sendText(text: String): Boolean = ws.send(text)
         override fun sendBinary(bytes: ByteArray, offset: Int, len: Int): Boolean =
             ws.send(bytes.toByteString(offset, len))
         override fun queueSize(): Long = ws.queueSize()
+        // OkHttp's queue depth has no signal to wait on.
+        override fun awaitQueueBelow(limitBytes: Long, timeoutMillis: Long) = Thread.sleep(1)
         override fun close(code: Int, reason: String?) {
             runCatching { ws.close(code, null) }
         }
     }
 
     private class StreamWire(private val stream: RelayRawStream) : Wire {
+        fun isFor(other: RelayRawStream) = stream === other
         @Volatile private var sentClose = false
 
         override fun sendText(text: String): Boolean = stream.send(RelayStreamCodec.encodeText(text))
         override fun sendBinary(bytes: ByteArray, offset: Int, len: Int): Boolean =
             stream.send(RelayStreamCodec.encodeBinary(bytes, offset, len))
         override fun queueSize(): Long = stream.queuedBytes()
+        override fun awaitQueueBelow(limitBytes: Long, timeoutMillis: Long) = stream.awaitQueueBelow(limitBytes, timeoutMillis)
         override fun close(code: Int, reason: String?) {
             if (!sentClose) {
                 sentClose = true
@@ -144,7 +152,9 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
     }
 
     private val input = object : InputStream() {
-        private var current: ByteString? = null
+        private var currentBytes: ByteArray? = null
+        private var currentString: ByteString? = null
+        private var currentSize = 0
         private var offset = 0
 
         override fun read(): Int {
@@ -155,34 +165,42 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             if (len == 0) return 0
             val deadline = soTimeoutMillis.takeIf { it > 0 }?.let { System.nanoTime() + it * 1_000_000L }
-            while (current == null || offset >= current!!.size) {
-                val wait = deadline?.let { (it - System.nanoTime()) / 1_000_000L } ?: POLL_MILLIS
-                if (deadline != null && wait <= 0) throw SocketTimeoutException("relay read timed out")
-                val next = try {
-                    incoming.poll(minOf(wait, POLL_MILLIS), TimeUnit.MILLISECONDS)
+            while (offset >= currentSize) {
+                val next: Any? = try {
+                    if (deadline == null) {
+                        // Nothing to poll for: closing the socket offers EOF, which ends this wait.
+                        incoming.take()
+                    } else {
+                        val wait = (deadline - System.nanoTime()) / 1_000_000L
+                        if (wait <= 0) throw SocketTimeoutException("relay read timed out")
+                        incoming.poll(wait, TimeUnit.MILLISECONDS)
+                    }
                 } catch (error: InterruptedException) {
                     Thread.currentThread().interrupt()
                     throw InterruptedIOException("relay read interrupted")
                 }
-                if (next != null) {
-                    if (next === EOF) {
+                when {
+                    next === EOF -> {
                         incoming.offer(EOF)
                         return -1
                     }
-                    current = next
-                    offset = 0
-                } else if (closed && incoming.isEmpty()) {
-                    return -1
+                    next is ByteArray -> {
+                        currentBytes = next; currentString = null; currentSize = next.size; offset = 0
+                    }
+                    next is ByteString -> {
+                        currentBytes = null; currentString = next; currentSize = next.size; offset = 0
+                    }
+                    closed && incoming.isEmpty() -> return -1
                 }
             }
-            val c = current!!
-            val n = minOf(len, c.size - offset)
-            c.copyInto(offset, b, off, n)
+            val n = minOf(len, currentSize - offset)
+            val bytes = currentBytes
+            if (bytes != null) System.arraycopy(bytes, offset, b, off, n) else currentString!!.copyInto(offset, b, off, n)
             offset += n
             return n
         }
 
-        override fun available(): Int = (current?.size ?: 0) - offset
+        override fun available(): Int = currentSize - offset
     }
 
     private val output = object : OutputStream() {
@@ -200,7 +218,7 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
                 val current = wire ?: throw failure.get() ?: IOException("relay session closed")
                 while (current.queueSize() > maxQueued) {
                     if (closed) throw failure.get() ?: IOException("relay session closed")
-                    Thread.sleep(5)
+                    current.awaitQueueBelow(maxQueued, 50L)
                 }
                 if (!current.sendBinary(b, pos, n)) throw failure.get() ?: IOException("relay send failed")
                 lastBinaryNanos = System.nanoTime()
@@ -241,8 +259,7 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
     }
 
     companion object {
-        private val EOF = ByteString.EMPTY
-        private const val POLL_MILLIS = 250L
+        private val EOF = Any()
         private const val MAX_FRAME = 64 * 1024
         private const val DEFAULT_MAX_QUEUED = 1L shl 20
         private const val MIN_MAX_QUEUED = 64L * 1024
@@ -414,6 +431,17 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
             if (bytes.size > 0) incoming.offer(bytes)
         }
 
+        /** An HTTP/3 frame's payload, queued as the array it was assembled in. */
+        fun onBinary(bytes: ByteArray) {
+            lastHeardNanos = System.nanoTime()
+            if (stage != Stage.OPEN) {
+                finish(RelayException("bad_request", message = "Data before the handshake finished"), 4403, null)
+                return
+            }
+            lastBinaryNanos = System.nanoTime()
+            if (bytes.isNotEmpty()) incoming.offer(bytes)
+        }
+
         fun onClosing(code: Int, reason: String) {
             val error = if (stage != Stage.OPEN) RelayException(reason.ifEmpty { RelayException.UNREACHABLE }) else null
             finish(error, 1000, reason.ifEmpty { null })
@@ -430,9 +458,11 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
 
     private inner class WsListener(hostId: String, signer: RelayDeviceSigner) : WebSocketListener() {
         private val state = SessionState(hostId, signer)
+        private var cachedWire: WsWire? = null
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            state.onText(text, WsWire(webSocket))
+            val wire = cachedWire?.takeIf { it.isFor(webSocket) } ?: WsWire(webSocket).also { cachedWire = it }
+            state.onText(text, wire)
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
@@ -462,29 +492,32 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
             }
         }
 
+        private var cachedWire: StreamWire? = null
+        private var activeWire: Wire? = null
+
+        private val sink = object : RelayStreamFramer.Sink {
+            override fun prelude() = Unit
+            override fun text(text: String) {
+                if (!closed) state.onText(text, activeWire!!)
+            }
+            override fun binary(bytes: ByteArray) {
+                if (!closed) state.onBinary(bytes)
+            }
+            override fun close(code: Int, reason: String) {
+                if (!closed) state.onClosing(code, reason)
+            }
+            override fun oversize() {
+                if (!closed) finish(RelayException("frame_too_large"), 4413, "frame_too_large")
+            }
+            override fun invalid(reason: String) {
+                if (!closed) finish(RelayException("bad_request", message = reason), 1008, "bad_request")
+            }
+        }
+
         override fun onBytes(stream: RelayRawStream, data: ByteArray, off: Int, len: Int) {
             if (closed) return
-            val sw = StreamWire(stream)
-            for (ev in framer.push(data, off, len)) {
-                when (ev) {
-                    RelayStreamFramer.Event.Prelude -> Unit
-                    is RelayStreamFramer.Event.Text -> state.onText(ev.data, sw)
-                    is RelayStreamFramer.Event.Binary -> state.onBinary(ev.data)
-                    is RelayStreamFramer.Event.Close -> {
-                        state.onClosing(ev.code, ev.reason)
-                        return
-                    }
-                    RelayStreamFramer.Event.Oversize -> {
-                        finish(RelayException("frame_too_large"), 4413, "frame_too_large")
-                        return
-                    }
-                    is RelayStreamFramer.Event.Invalid -> {
-                        finish(RelayException("bad_request", message = ev.reason), 1008, "bad_request")
-                        return
-                    }
-                }
-                if (closed) return
-            }
+            activeWire = cachedWire?.takeIf { it.isFor(stream) } ?: StreamWire(stream).also { cachedWire = it }
+            framer.pushDirect(data, off, len, sink)
         }
 
         override fun onHttpError(stream: RelayRawStream, status: Int, body: String) {

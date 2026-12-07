@@ -33,7 +33,8 @@ class RelayDatagramSession internal constructor(
     private val closed = AtomicBoolean(false)
     private val rxBuf = ByteArray(MAX_PACKET_SIZE)
     private val rxPacket = DatagramPacket(rxBuf, rxBuf.size)
-    private val txLocal = ThreadLocal.withInitial { ByteArray(MAX_PACKET_SIZE) }
+    /** One reusable packet (and its buffer) per sending thread: media goes out at hundreds of datagrams a second. */
+    private val txLocal = ThreadLocal.withInitial { DatagramPacket(ByteArray(MAX_PACKET_SIZE), MAX_PACKET_SIZE) }
     private val schedulerLock = Any()
     private var scheduler: ScheduledExecutorService? = null
 
@@ -118,12 +119,14 @@ class RelayDatagramSession internal constructor(
     fun send(flow: Byte, payload: ByteArray, offset: Int = 0, length: Int = payload.size): Boolean {
         if (closed.get() || length <= 0 || length > MAX_PAYLOAD_SIZE) return false
         if (offset < 0 || offset + length > payload.size) return false
-        val buf = txLocal.get()!!
+        val packet = txLocal.get()!!
+        val buf = packet.data
         System.arraycopy(token, 0, buf, 0, TOKEN_SIZE)
         buf[TOKEN_SIZE] = flow
         System.arraycopy(payload, offset, buf, HEADER_SIZE, length)
         return try {
-            udpSocket.send(DatagramPacket(buf, HEADER_SIZE + length))
+            packet.setData(buf, 0, HEADER_SIZE + length)
+            udpSocket.send(packet)
             true
         } catch (_: IOException) {
             false

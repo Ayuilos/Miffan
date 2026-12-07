@@ -22,6 +22,14 @@ interface RelayRawStream {
 
     /** Initiates teardown of the underlying HTTP stream. */
     fun close(code: Int = 1000, reason: String = "")
+
+    /**
+     * Waits until [queuedBytes] is at most [limitBytes], the stream ends, or about [timeoutMillis]
+     * pass. The default sleeps a moment; a transport that can signal a drained queue overrides it.
+     */
+    fun awaitQueueBelow(limitBytes: Long, timeoutMillis: Long) {
+        if (queuedBytes() > limitBytes) Thread.sleep(minOf(timeoutMillis, 2L).coerceAtLeast(1L))
+    }
 }
 
 interface RelayRawStreamListener {
@@ -128,8 +136,34 @@ class RelayStreamFramer {
 
     fun hasPartial(): Boolean = !halted && hdrLen > 0
 
+    /** Where [pushDirect] hands what it parsed; a binary frame arrives as the array it was assembled in. */
+    internal interface Sink {
+        fun prelude()
+        fun text(text: String)
+        fun binary(bytes: ByteArray)
+        fun close(code: Int, reason: String)
+        fun oversize()
+        fun invalid(reason: String)
+    }
+
     fun push(chunk: ByteArray, off: Int = 0, len: Int = chunk.size - off): List<Event> {
         val out = ArrayList<Event>(2)
+        pushDirect(chunk, off, len, object : Sink {
+            override fun prelude() { out += Event.Prelude }
+            override fun text(text: String) { out += Event.Text(text) }
+            override fun binary(bytes: ByteArray) { out += Event.Binary(if (bytes.isEmpty()) ByteString.EMPTY else bytes.toByteString(0, bytes.size)) }
+            override fun close(code: Int, reason: String) { out += Event.Close(code, reason) }
+            override fun oversize() { out += Event.Oversize }
+            override fun invalid(reason: String) { out += Event.Invalid(reason) }
+        })
+        return out
+    }
+
+    /**
+     * [push] without building [Event]s or copying binary payloads into a [ByteString]: the caller owns
+     * each array [Sink.binary] receives.
+     */
+    internal fun pushDirect(chunk: ByteArray, off: Int, len: Int, sink: Sink) {
         var pos = off
         val end = off + len
 
@@ -149,7 +183,7 @@ class RelayStreamFramer {
                 // Guard unsigned lengths >= 2 GiB (negative signed Int) as well as > 65536.
                 if (rawLen < 0) {
                     halted = true
-                    out += Event.Oversize
+                    sink.oversize()
                     break
                 }
                 frameLen = rawLen
@@ -158,53 +192,53 @@ class RelayStreamFramer {
                     RelayStreamCodec.TYPE_PRELUDE -> {
                         if (frameLen != 0) {
                             halted = true
-                            out += Event.Invalid("bad_prelude")
+                            sink.invalid("bad_prelude")
                             break
                         }
                         hdrLen = 0
-                        out += Event.Prelude
+                        sink.prelude()
                         continue
                     }
                     RelayStreamCodec.TYPE_TEXT -> {
                         if (frameLen > RelayStreamCodec.MAX_TEXT_FRAME) {
                             halted = true
-                            out += Event.Oversize
+                            sink.oversize()
                             break
                         }
                         if (frameLen == 0) {
                             hdrLen = 0
-                            out += Event.Text("")
+                            sink.text("")
                             continue
                         }
                     }
                     RelayStreamCodec.TYPE_BINARY -> {
                         if (frameLen > RelayStreamCodec.MAX_BINARY_FRAME) {
                             halted = true
-                            out += Event.Oversize
+                            sink.oversize()
                             break
                         }
                         if (frameLen == 0) {
                             hdrLen = 0
-                            out += Event.Binary(ByteString.EMPTY)
+                            sink.binary(EMPTY_BYTES)
                             continue
                         }
                     }
                     RelayStreamCodec.TYPE_CLOSE -> {
                         if (frameLen > 125 || frameLen == 1) {
                             halted = true
-                            out += Event.Invalid("bad_close")
+                            sink.invalid("bad_close")
                             break
                         }
                         if (frameLen == 0) {
                             halted = true
                             hdrLen = 0
-                            out += Event.Close(1000, "")
+                            sink.close(1000, "")
                             break
                         }
                     }
                     else -> {
                         halted = true
-                        out += Event.Invalid("bad_type")
+                        sink.invalid("bad_type")
                         break
                     }
                 }
@@ -227,31 +261,30 @@ class RelayStreamFramer {
             payloadPos = 0
 
             when (type) {
-                RelayStreamCodec.TYPE_BINARY -> out += Event.Binary(body.toByteString(0, body.size))
+                RelayStreamCodec.TYPE_BINARY -> sink.binary(body)
                 RelayStreamCodec.TYPE_TEXT -> {
                     val decoded = decodeUtf8Strict(body, 0, body.size)
                     if (decoded == null) {
                         halted = true
-                        out += Event.Invalid("invalid_utf8")
+                        sink.invalid("invalid_utf8")
                         break
                     }
-                    out += Event.Text(decoded)
+                    sink.text(decoded)
                 }
                 RelayStreamCodec.TYPE_CLOSE -> {
                     val code = ((body[0].toInt() and 0xff) shl 8) or (body[1].toInt() and 0xff)
                     val reason = decodeUtf8Strict(body, 2, body.size - 2)
                     if (reason == null) {
                         halted = true
-                        out += Event.Invalid("invalid_utf8")
+                        sink.invalid("invalid_utf8")
                         break
                     }
                     halted = true
-                    out += Event.Close(code, reason)
+                    sink.close(code, reason)
                     break
                 }
             }
         }
-        return out
     }
 
     private fun decodeUtf8Strict(bytes: ByteArray, off: Int, len: Int): String? {
