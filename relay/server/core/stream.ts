@@ -51,8 +51,11 @@ export function encodeStreamClose(code: number, reason: string): Uint8Array {
 function packFrame(type: number, body: Uint8Array): Uint8Array {
   const out = new Uint8Array(5 + body.length);
   out[0] = type;
-  const view = new DataView(out.buffer, out.byteOffset, 5);
-  view.setUint32(1, body.length, false);
+  const n = body.length;
+  out[1] = (n >>> 24) & 0xff;
+  out[2] = (n >>> 16) & 0xff;
+  out[3] = (n >>> 8) & 0xff;
+  out[4] = n & 0xff;
   if (body.length > 0) out.set(body, 5);
   return out;
 }
@@ -62,7 +65,7 @@ export class StreamDecoder {
   private hdrLen = 0;
   private frameType = 0;
   private frameLen = 0;
-  private payload = EMPTY;
+  private payload: Uint8Array = EMPTY;
   private payloadPos = 0;
   private halted = false;
 
@@ -87,7 +90,7 @@ export class StreamDecoder {
         if (this.hdrLen < 5) break;
 
         this.frameType = this.hdr[0]!;
-        this.frameLen = new DataView(this.hdr.buffer, this.hdr.byteOffset, 5).getUint32(1, false);
+        this.frameLen = ((this.hdr[1]! << 24) | (this.hdr[2]! << 16) | (this.hdr[3]! << 8) | this.hdr[4]!) >>> 0;
 
         if (this.frameType === STREAM_TYPE.prelude) {
           if (this.frameLen !== 0) {
@@ -140,15 +143,25 @@ export class StreamDecoder {
           break;
         }
 
-        this.payload = new Uint8Array(this.frameLen);
-        this.payloadPos = 0;
+        // A frame that arrives whole in this chunk is a view of it, not a copy. The chunk belongs to the
+        // caller, which hands the frame on before reading the next one.
+        if (chunk.length - offset >= this.frameLen) {
+          this.payload = chunk.subarray(offset, offset + this.frameLen);
+          this.payloadPos = this.frameLen;
+          offset += this.frameLen;
+        } else {
+          this.payload = new Uint8Array(this.frameLen);
+          this.payloadPos = 0;
+        }
       }
 
-      const take = Math.min(this.frameLen - this.payloadPos, chunk.length - offset);
-      this.payload.set(chunk.subarray(offset, offset + take), this.payloadPos);
-      this.payloadPos += take;
-      offset += take;
-      if (this.payloadPos < this.frameLen) break;
+      if (this.payloadPos < this.frameLen) {
+        const take = Math.min(this.frameLen - this.payloadPos, chunk.length - offset);
+        this.payload.set(chunk.subarray(offset, offset + take), this.payloadPos);
+        this.payloadPos += take;
+        offset += take;
+        if (this.payloadPos < this.frameLen) break;
+      }
 
       const body = this.payload;
       const type = this.frameType;

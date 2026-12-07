@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +31,7 @@ const (
 	dgramKeepaliveInterval = 15 * time.Second
 	dgramProbeTimeout      = 2500 * time.Millisecond
 	dgramProbeRetry        = 250 * time.Millisecond
-	dgramSocketBufBytes    = 1 << 20
+	dgramSocketBufBytes    = 4 << 20
 )
 
 type udpEndpoint struct {
@@ -42,7 +43,10 @@ type udpEndpoint struct {
 type dgramFlowSocket struct {
 	flow   byte
 	target *net.UDPAddr
-	sock   *net.UDPConn
+	// targetAddrPort is target as a value, so a packet is sent to it, and its source compared with
+	// it, without allocating an address.
+	targetAddrPort netip.AddrPort
+	sock           *net.UDPConn
 }
 
 var defaultSunshineUDPTargets = map[byte]string{
@@ -96,9 +100,10 @@ func openFlowSockets(targets map[byte]*net.UDPAddr) (map[byte]*dgramFlowSocket, 
 		}
 		tuneUDPSocket(sock)
 		flows[flow] = &dgramFlowSocket{
-			flow:   flow,
-			target: target,
-			sock:   sock,
+			flow:           flow,
+			target:         target,
+			targetAddrPort: target.AddrPort(),
+			sock:           sock,
 		}
 	}
 	return flows, nil
@@ -280,6 +285,14 @@ func (c *connector) forwardDatagram(
 
 	var wg sync.WaitGroup
 
+	// The three flows by their byte, for a lookup without hashing.
+	var flowByID [4]*dgramFlowSocket
+	for id, f := range flows {
+		if int(id) < len(flowByID) {
+			flowByID[id] = f
+		}
+	}
+
 	// Unblock blocking socket reads if the parent context is cancelled.
 	wg.Add(1)
 	go func() {
@@ -372,22 +385,22 @@ func (c *connector) forwardDatagram(
 				finish(closeNormal, "peer_closed")
 				return
 			}
-			if n < dgramHeaderSize || !bytes.Equal(buf[:dgramTokenSize], hostToken[:]) {
+			if n < dgramHeaderSize || *(*[dgramTokenSize]byte)(buf[:dgramTokenSize]) != hostToken {
 				continue
 			}
 			flow := buf[dgramTokenSize]
-			if flow == dgramFlowAck {
+			if int(flow) >= len(flowByID) {
 				continue
 			}
-			f, ok := flows[flow]
-			if !ok {
+			f := flowByID[flow]
+			if f == nil {
 				continue
 			}
 			payload := buf[dgramHeaderSize:n]
 			if len(payload) == 0 {
 				continue
 			}
-			if _, err := f.sock.WriteToUDP(payload, f.target); err == nil {
+			if _, err := f.sock.WriteToUDPAddrPort(payload, f.targetAddrPort); err == nil {
 				fromRelay.Add(int64(len(payload)))
 			}
 		}
@@ -404,7 +417,7 @@ func (c *connector) forwardDatagram(
 			copy(pkt[:dgramTokenSize], hostToken[:])
 			pkt[dgramTokenSize] = f.flow
 			for ctx.Err() == nil {
-				n, src, err := f.sock.ReadFromUDP(pkt[dgramHeaderSize:])
+				n, src, err := f.sock.ReadFromUDPAddrPort(pkt[dgramHeaderSize:])
 				if err != nil {
 					if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 						return
@@ -424,7 +437,7 @@ func (c *connector) forwardDatagram(
 				if n <= 0 || n > dgramMaxPayload {
 					continue
 				}
-				if src == nil || !src.IP.IsLoopback() || src.Port != f.target.Port {
+				if !src.IsValid() || !src.Addr().Unmap().IsLoopback() || src.Port() != f.targetAddrPort.Port() {
 					continue
 				}
 				total := dgramHeaderSize + n

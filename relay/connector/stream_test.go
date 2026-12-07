@@ -426,3 +426,121 @@ func itoa(n int) string {
 	}
 	return string(b[i:])
 }
+
+func TestAsyncStreamPipeCoalescesFramesAndDrainsBeforeEOF(t *testing.T) {
+	p := newAsyncStreamPipe(1 << 10)
+	for i := 0; i < 3; i++ {
+		if err := p.WriteFrame(streamTypeBinary, []byte{byte(i), byte(i)}, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = p.Close()
+	got, err := io.ReadAll(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []byte
+	for i := 0; i < 3; i++ {
+		want = append(want, encodeStreamFrameBytes(streamTypeBinary, []byte{byte(i), byte(i)})...)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got %x want %x", got, want)
+	}
+}
+
+func TestAsyncStreamPipeBackpressureAndDeadline(t *testing.T) {
+	p := newAsyncStreamPipe(64)
+	// Fits: no wait.
+	if err := p.WriteFrame(streamTypeBinary, make([]byte, 40), 0); err != nil {
+		t.Fatal(err)
+	}
+	// Does not fit and nobody reads: the deadline fails it and the pipe.
+	start := time.Now()
+	err := p.WriteFrame(streamTypeBinary, make([]byte, 60), time.Now().Add(50*time.Millisecond).UnixNano())
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("err = %v", err)
+	}
+	if d := time.Since(start); d < 40*time.Millisecond || d > time.Second {
+		t.Fatalf("waited %s", d)
+	}
+	if _, err := p.Read(make([]byte, 8)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read after failure = %v", err)
+	}
+	// A deadline already past fails at once.
+	q := newAsyncStreamPipe(64)
+	if err := q.WriteFrame(streamTypeBinary, []byte{1}, time.Now().Add(-time.Second).UnixNano()); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("past deadline = %v", err)
+	}
+}
+
+func TestAsyncStreamPipeWriterWaitsForReader(t *testing.T) {
+	p := newAsyncStreamPipe(64)
+	done := make(chan error, 1)
+	go func() { done <- p.WriteFrame(streamTypeBinary, make([]byte, 200), 0) }() // larger than the buffer
+	var total int
+	buf := make([]byte, 32)
+	for total < 205 {
+		n, err := p.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += n
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAsyncStreamPipeCloseWithErrorUnblocksBothSides(t *testing.T) {
+	p := newAsyncStreamPipe(8)
+	readErr := make(chan error, 1)
+	go func() { _, err := p.Read(make([]byte, 4)); readErr <- err }()
+	time.Sleep(20 * time.Millisecond)
+	boom := errors.New("boom")
+	_ = p.CloseWithError(boom)
+	if err := <-readErr; !errors.Is(err, boom) {
+		t.Fatalf("read = %v", err)
+	}
+	if _, err := p.Write([]byte("x")); !errors.Is(err, boom) {
+		t.Fatalf("write = %v", err)
+	}
+	// A writer blocked on a full buffer is released too.
+	q := newAsyncStreamPipe(4)
+	writeErr := make(chan error, 1)
+	go func() { _, err := q.Write(make([]byte, 100)); writeErr <- err }()
+	time.Sleep(20 * time.Millisecond)
+	_ = q.readerCloser().Close()
+	if err := <-writeErr; !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("blocked write = %v", err)
+	}
+}
+
+func TestStreamConnOverAsyncPipe(t *testing.T) {
+	c2s := newAsyncStreamPipe(asyncStreamPipeBytes)
+	s2cR, s2cW := io.Pipe()
+	_, cancel := context.WithCancel(context.Background())
+	sc := newStreamConn(cancel, c2s, s2cR)
+	defer sc.Close()
+	if err := sc.WriteMessage(websocket.TextMessage, []byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.WriteMessage(websocket.BinaryMessage, []byte{9, 8}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.WriteClose(1000, "bye", time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(c2s)
+	want := append(encodeStreamFrameBytes(streamTypeText, []byte("hi")), encodeStreamFrameBytes(streamTypeBinary, []byte{9, 8})...)
+	want = append(want, encodeStreamCloseBytes(1000, "bye")...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got %x want %x", got, want)
+	}
+	go func() {
+		_, _ = s2cW.Write(encodeStreamFrameBytes(streamTypeBinary, []byte{1}))
+		_ = s2cW.Close()
+	}()
+	if kind, data, err := sc.ReadMessage(); err != nil || kind != websocket.BinaryMessage || !bytes.Equal(data, []byte{1}) {
+		t.Fatalf("read = %d %x %v", kind, data, err)
+	}
+}

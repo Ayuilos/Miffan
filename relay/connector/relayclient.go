@@ -254,14 +254,14 @@ func (c *relayClient) dnsEdgeCandidates(ctx context.Context) []string {
 
 func (c *relayClient) dialStream(streamCtx, dialCtx context.Context, edge, path string, withToken bool) (*streamConn, error) {
 	reqCtx, cancelReq := context.WithCancel(streamCtx)
-	pr, pw := io.Pipe()
+	pipe := newAsyncStreamPipe(asyncStreamPipeBytes)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.base.String()+path, &streamBodyReader{
-		r: io.MultiReader(bytes.NewReader(streamPreludeBytes[:]), pr),
-		c: pr,
+		r: io.MultiReader(bytes.NewReader(streamPreludeBytes[:]), pipe),
+		c: pipe.readerCloser(),
 	})
 	if err != nil {
-		_ = pw.Close()
-		_ = pr.Close()
+		_ = pipe.Close()
+		_ = pipe.readerCloser().Close()
 		cancelReq()
 		return nil, err
 	}
@@ -274,12 +274,15 @@ func (c *relayClient) dialStream(streamCtx, dialCtx context.Context, edge, path 
 		Transport:     c.pool().transportFor(c, edge),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	abort := func() {
+		_ = pipe.Close()
+		_ = pipe.readerCloser().Close()
+		cancelReq()
+	}
 	res, err := h3c.Do(req)
 	notTimedOut := stopWatch()
 	if err != nil {
-		_ = pw.Close()
-		_ = pr.Close()
-		cancelReq()
+		abort()
 		if !notTimedOut && dialCtx.Err() != nil {
 			return nil, dialCtx.Err()
 		}
@@ -287,20 +290,16 @@ func (c *relayClient) dialStream(streamCtx, dialCtx context.Context, edge, path 
 	}
 	if !notTimedOut && dialCtx.Err() != nil {
 		_ = res.Body.Close()
-		_ = pw.Close()
-		_ = pr.Close()
-		cancelReq()
+		abort()
 		return nil, dialCtx.Err()
 	}
 	if res.StatusCode != http.StatusOK {
 		re := parseRelayError(res)
 		_ = res.Body.Close()
-		_ = pw.Close()
-		_ = pr.Close()
-		cancelReq()
+		abort()
 		return nil, re
 	}
-	return newStreamConn(cancelReq, pw, res.Body), nil
+	return newStreamConn(cancelReq, pipe, res.Body), nil
 }
 
 func (c *relayClient) dialStreamAny(streamCtx, dialCtx context.Context, edges []string, path string, withToken bool) (relayConn, string, error) {

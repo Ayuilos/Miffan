@@ -69,6 +69,9 @@ type link struct {
 	activeEdge    string
 	viaStream     bool
 	streamCapable bool
+	// lowLatency: the relay does not bill per frame (no daily message quota), so output is framed
+	// without the 2/10/40 ms coalescing that spares a metered platform's message count.
+	lowLatency bool
 }
 
 func (l *link) ensureH3Pool() *h3Pool {
@@ -90,12 +93,19 @@ func (l *link) closeH3Pool() {
 	}
 }
 
-func (l *link) setControlMeta(viaStream bool, edge string, streamCapable bool) {
+func (l *link) setControlMeta(viaStream bool, edge string, streamCapable, lowLatency bool) {
 	l.selMu.Lock()
 	l.viaStream = viaStream
 	l.activeEdge = edge
 	l.streamCapable = streamCapable
+	l.lowLatency = lowLatency
 	l.selMu.Unlock()
+}
+
+func (l *link) lowLatencyFraming() bool {
+	l.selMu.Lock()
+	defer l.selMu.Unlock()
+	return l.lowLatency
 }
 
 func (l *link) sessionPrefs() (viaStream bool, activeEdge string, streamCapable bool, h3 *h3Pool) {
@@ -377,11 +387,20 @@ func (l *link) controlOnce(ctx context.Context, forceProbe bool) (out outcome) {
 		Capabilities struct {
 			Stream bool `json:"stream"`
 		} `json:"capabilities"`
+		Policy *struct {
+			Quotas struct {
+				HostDailyMessages int `json:"hostDailyMessages"`
+			} `json:"quotas"`
+		} `json:"policy"`
 	}
 	if err := readJSON(ws, &hello); err != nil || hello.T != "hello" {
 		return handshakeFailure(err, "protocol", c.timing)
 	}
-	l.setControlMeta(viaStream, edge, hello.Capabilities.Stream)
+	// A relay without a daily message quota does not bill per frame (a self-hosted server); one that
+	// has a quota (the Cloudflare Workers deployment) keeps the coalescing. A hello without a policy
+	// keeps it too.
+	l.setControlMeta(viaStream, edge, hello.Capabilities.Stream,
+		hello.Policy != nil && hello.Policy.Quotas.HostDailyMessages == 0)
 
 	c.update(l.url, func(s *state) {
 		now := time.Now().UTC().Format(time.RFC3339)

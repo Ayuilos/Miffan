@@ -122,7 +122,7 @@ func (c *connector) session(ctx context.Context, l *link, sid, ch string, p pace
 	}
 
 	// 3. verify against the allowlist as it is now (pair/unpair take effect on the next handshake)
-	cfg, err := loadConfig(c.paths)
+	cfg, err := loadConfigCached(c.paths)
 	if err != nil {
 		closeWith(closeError, "internal")
 		return
@@ -143,27 +143,45 @@ func (c *connector) session(ctx context.Context, l *link, sid, ch string, p pace
 		closeWith(closeError, "internal")
 		return
 	}
+	// 4. the only place a connection to the local machine is made, and only to the configured target.
+	// Dialled while `ok` is on its way, so the phone does not wait for the two one after the other.
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	dialed := make(chan dialResult, 1)
+	go func() {
+		conn, err := net.DialTimeout("tcp", target, 5*time.Second)
+		dialed <- dialResult{conn, err}
+	}()
 	if err := writeText(map[string]string{"t": "ok"}); err != nil {
+		go func() {
+			if r := <-dialed; r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}()
 		return
 	}
-
-	// 4. the only place a connection to the local machine is made, and only to the configured target
-	local, err := net.DialTimeout("tcp", target, 5*time.Second)
-	if err != nil {
+	dr := <-dialed
+	if dr.err != nil {
 		c.log.printf("session %s: cannot reach the local target", short)
 		closeWith(closeError, "target_unavailable")
 		return
 	}
+	local := dr.conn
 	defer local.Close()
+	if tc, ok := local.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
 	c.log.printf("session %s ch=%s device=%s up in %s", short, ch, deviceID[:6], time.Since(start).Round(time.Millisecond))
 
-	up, down := c.forward(ctx, ws, local, &wmu, p)
+	up, down := c.forward(ctx, ws, local, &wmu, p, l.lowLatencyFraming())
 	c.log.printf("session %s closed after %s: %d B to relay, %d B from relay", short, time.Since(start).Round(time.Second), up, down)
 }
 
 // forward copies in both directions until either side ends and returns the byte counts
 // (toRelay, fromRelay).
-func (c *connector) forward(ctx context.Context, ws relayConn, local net.Conn, wmu *sync.Mutex, p pace) (int64, int64) {
+func (c *connector) forward(ctx context.Context, ws relayConn, local net.Conn, wmu *sync.Mutex, p pace, lowLatency bool) (int64, int64) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var toRelay, fromRelay int64
@@ -240,6 +258,9 @@ func (c *connector) forward(ctx context.Context, ws relayConn, local net.Conn, w
 	bkt := newBucket(p)
 	buf := make([]byte, bkt.frameLimit())
 	fr := newFramer()
+	if lowLatency {
+		fr = newLowLatencyFramer()
+	}
 	for ctx.Err() == nil {
 		n, err := fr.read(local, buf)
 		if n > 0 {

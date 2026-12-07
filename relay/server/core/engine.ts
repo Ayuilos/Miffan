@@ -175,7 +175,9 @@ export class Engine {
   private budgetCache?: { state: BudgetState; at: number; day: string };
   /** Increments the global budget has not acknowledged yet; `reqs` is in request units. */
   private unreported = { bytes: 0, minutes: 0, reqs: 0 };
-  private windows = new Map<string, RateWindow>();
+  /** Rate windows per session id, one per direction; keyed by sid so a lookup builds no string. */
+  private windows = new Map<string, { c?: RateWindow; h?: RateWindow }>();
+  private readonly allowances: { control: number; media: number };
   private dayCache?: { num: number; str: string };
 
   constructor(
@@ -183,6 +185,10 @@ export class Engine {
     private cfg: RelayConfig,
   ) {
     this.pendDay = utcDay(p.now());
+    this.allowances = {
+      control: allowanceBytes(paceFor(cfg, "control")),
+      media: allowanceBytes(paceFor(cfg, "media")),
+    };
     // After hibernation, rebuild what was only in memory from the sockets' attachments. Unwritten
     // counts keep the day they were made on, even when the object wakes after UTC midnight.
     for (const s of p.allSockets()) {
@@ -206,6 +212,17 @@ export class Engine {
     const str = utcDay(now);
     this.dayCache = { num, str };
     return str;
+  }
+
+  /** The sliding window of one direction of a session, created on first use. */
+  private windowFor(sid: string, role: "c" | "h"): RateWindow {
+    let entry = this.windows.get(sid);
+    if (!entry) this.windows.set(sid, (entry = {}));
+    return (entry[role] ??= new RateWindow());
+  }
+
+  private allowanceFor(ch: Channel): number {
+    return ch === "control" ? this.allowances.control : this.allowances.media;
   }
 
   private capabilities() {
@@ -630,13 +647,11 @@ export class Engine {
     }
     const bytes = frameBytes(msg);
     const now = this.p.now();
-    const key = `${a.sid}|${a.role}`;
-    let win = this.windows.get(key);
-    if (!win) this.windows.set(key, (win = new RateWindow()));
+    const win = this.windowFor(a.sid, a.role);
     // Binary bytes are held to the channel's pace; every frame, text or binary, counts against the
     // frame limit, because the platform bills each received message (PROTOCOL §6.2).
     const binBytes = text ? 0 : bytes;
-    if (win.wouldExceed(now, binBytes, allowanceBytes(paceFor(this.cfg, a.ch)), LIMITS.maxFramesPerWindow)) {
+    if (win.wouldExceed(now, binBytes, this.allowanceFor(a.ch), LIMITS.maxFramesPerWindow)) {
       this.log("rate_limited", { ch: a.ch });
       this.closeSession(a.sid, CLOSE_CODE.rate_limited, "rate_limited");
       return;
@@ -661,10 +676,8 @@ export class Engine {
     const a = sock.att();
     if (a.role !== role || !a.paired || a.x) return false;
     const now = this.p.now();
-    const key = `${sid}|${role}`;
-    let win = this.windows.get(key);
-    if (!win) this.windows.set(key, (win = new RateWindow()));
-    if (win.wouldExceed(now, bytes, allowanceBytes(paceFor(this.cfg, a.ch)), 0)) {
+    const win = this.windowFor(sid, role);
+    if (win.wouldExceed(now, bytes, this.allowanceFor(a.ch), 0)) {
       return false;
     }
     win.add(now, bytes);
@@ -702,7 +715,12 @@ export class Engine {
     }
     const wasEmpty = pendingIsEmpty(this.pend);
     this.pend[meterChannel(a.ch)] += bytes;
-    const next: SessAtt = { ...a, lb: binary ? now : a.lb, p: { ...a.p, b: a.p.b + bytes, n: (a.p.n ?? 0) + 1, d: day } };
+    // Updated in place (`a` is this socket's own copy of its attachment) to avoid two object spreads per frame.
+    const next = a;
+    if (binary) next.lb = now;
+    next.p.b += bytes;
+    next.p.n = (next.p.n ?? 0) + 1;
+    next.p.d = day;
     const minute = Math.floor(now / 60_000);
     if (binary && minute > this.lastMinute()) {
       this.lm = minute;
@@ -734,8 +752,7 @@ export class Engine {
   private closeSession(sid: string, code: number, reason: Reason | string): void {
     this.p.dgram?.unregister(sid);
     for (const tag of [`c:${sid}`, `h:${sid}`]) for (const s of this.p.sockets(tag)) this.shut(s, code, reason);
-    this.windows.delete(`${sid}|c`);
-    this.windows.delete(`${sid}|h`);
+    this.windows.delete(sid);
     this.p.waitUntil(this.flush());
     this.reschedule();
   }
@@ -760,8 +777,7 @@ export class Engine {
     }
     this.p.dgram?.unregister(a.sid);
     if (!a.x) this.peerClosed(a); // one side closed (any code): close the other with 1000 peer_closed
-    this.windows.delete(`${a.sid}|c`);
-    this.windows.delete(`${a.sid}|h`);
+    this.windows.delete(a.sid);
     this.p.waitUntil(this.flush());
     this.reschedule();
   }

@@ -342,3 +342,52 @@ describe("BunUdpRelay end-to-end", () => {
     }
   });
 });
+
+describe("BunUdpRelay token lookup", () => {
+  test("tokens sharing their first word are told apart; an unregistered one with the same prefix is dropped", async () => {
+    const udp = await BunUdpRelay.create({ port: 0, hostname: "127.0.0.1" });
+    const mk = (tail: number) => {
+      const t = new Uint8Array(16);
+      t.set([0xde, 0xad, 0xbe, 0xef], 0); // the same first word for all of them
+      t.fill(tail, 4);
+      return t;
+    };
+    const [c1, h1, c2, h2, stray] = [mk(1), mk(2), mk(3), mk(4), mk(5)];
+    udp.register("sid1", c1, h1, () => true);
+    udp.register("sid2", c2, h2, () => true);
+    const p1c = await udpPeer();
+    const p1h = await udpPeer();
+    const p2c = await udpPeer();
+    const p2h = await udpPeer();
+    try {
+      const bind = (peer: Awaited<ReturnType<typeof udpPeer>>, tok: Uint8Array) =>
+        peer.sock.send(Buffer.concat([Buffer.from(tok), Buffer.from([0xff])]), udp.port, "127.0.0.1");
+      for (const [peer, tok] of [[p1c, c1], [p1h, h1], [p2c, c2], [p2h, h2]] as const) {
+        bind(peer, tok);
+        expect((await peer.nextPacket()).data[16]).toBe(0xfe);
+      }
+      const data = (tok: Uint8Array, text: string) => Buffer.concat([Buffer.from(tok), Buffer.from([0x01]), Buffer.from(text)]);
+      p1c.sock.send(data(c1, "one"), udp.port, "127.0.0.1");
+      p2c.sock.send(data(c2, "two"), udp.port, "127.0.0.1");
+      const got1 = await p1h.nextPacket();
+      const got2 = await p2h.nextPacket();
+      expect(got1.data.subarray(0, 16)).toEqual(Buffer.from(h1));
+      expect(got1.data.subarray(17).toString()).toBe("one");
+      expect(got2.data.subarray(0, 16)).toEqual(Buffer.from(h2));
+      expect(got2.data.subarray(17).toString()).toBe("two");
+      // Same prefix, unknown token: silently dropped.
+      p1c.sock.send(data(stray, "nope"), udp.port, "127.0.0.1");
+      await p1h.expectNothing();
+      await p2h.expectNothing();
+      // Revoking one session leaves the other working.
+      udp.unregister("sid1");
+      p1c.sock.send(data(c1, "dead"), udp.port, "127.0.0.1");
+      await p1h.expectNothing();
+      p2c.sock.send(data(c2, "still"), udp.port, "127.0.0.1");
+      expect((await p2h.nextPacket()).data.subarray(17).toString()).toBe("still");
+    } finally {
+      for (const p of [p1c, p1h, p2c, p2h]) p.sock.close();
+      udp.close();
+    }
+  });
+});

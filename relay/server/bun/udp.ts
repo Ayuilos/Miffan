@@ -30,13 +30,37 @@ interface PeerSlot {
   sid: string;
   role: "c" | "h";
   tokenBytes: Uint8Array;
+  /** The 16-byte token as four big-endian words: matching it allocates nothing (no hex string per packet). */
+  t0: number;
+  t1: number;
+  t2: number;
+  t3: number;
   peer?: PeerSlot;
-  addr?: { address: string; port: number };
+  /** Last source address seen with this slot's token; `addrHost` is unset until the first packet. */
+  addrHost?: string;
+  addrPort: number;
   onForward: (role: "c" | "h", bytes: number) => boolean;
 }
 
-function tokenHex(bytes: Uint8Array): string {
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex");
+function makeSlot(
+  sid: string,
+  role: "c" | "h",
+  token: Uint8Array,
+  onForward: (role: "c" | "h", bytes: number) => boolean,
+): PeerSlot {
+  const tokenBytes = new Uint8Array(token);
+  const b = Buffer.from(tokenBytes.buffer, tokenBytes.byteOffset, tokenBytes.byteLength);
+  return {
+    sid,
+    role,
+    tokenBytes,
+    t0: b.readInt32BE(0),
+    t1: b.readInt32BE(4),
+    t2: b.readInt32BE(8),
+    t3: b.readInt32BE(12),
+    addrPort: 0,
+    onForward,
+  };
 }
 
 function isErrno(e: unknown, ...codes: string[]): boolean {
@@ -49,8 +73,9 @@ export class BunUdpRelay {
   readonly publicPort: number;
   readonly publicHost?: string;
 
-  private readonly byToken = new Map<string, PeerSlot>();
-  private readonly bySid = new Map<string, [string, string]>();
+  /** Slots by the first token word; an array only when two tokens share it (astronomically rare). */
+  private readonly byPrefix = new Map<number, PeerSlot | PeerSlot[]>();
+  private readonly bySid = new Map<string, [PeerSlot, PeerSlot]>();
 
   private constructor(
     private readonly sock: Bun.udp.Socket<"buffer">,
@@ -124,45 +149,68 @@ export class BunUdpRelay {
       throw new Error("UDP session tokens must be 16 bytes");
     }
     this.unregister(sid);
-    const cKey = tokenHex(clientToken);
-    const hKey = tokenHex(hostToken);
-    const clientSlot: PeerSlot = {
-      sid,
-      role: "c",
-      tokenBytes: new Uint8Array(clientToken),
-      onForward,
-    };
-    const hostSlot: PeerSlot = {
-      sid,
-      role: "h",
-      tokenBytes: new Uint8Array(hostToken),
-      onForward,
-    };
+    const clientSlot = makeSlot(sid, "c", clientToken, onForward);
+    const hostSlot = makeSlot(sid, "h", hostToken, onForward);
     clientSlot.peer = hostSlot;
     hostSlot.peer = clientSlot;
-    this.byToken.set(cKey, clientSlot);
-    this.byToken.set(hKey, hostSlot);
-    this.bySid.set(sid, [cKey, hKey]);
+    this.insertSlot(clientSlot);
+    this.insertSlot(hostSlot);
+    this.bySid.set(sid, [clientSlot, hostSlot]);
   }
 
   unregister(sid: string): void {
-    const keys = this.bySid.get(sid);
-    if (!keys) return;
+    const slots = this.bySid.get(sid);
+    if (!slots) return;
     this.bySid.delete(sid);
-    this.byToken.delete(keys[0]);
-    this.byToken.delete(keys[1]);
+    this.removeSlot(slots[0]);
+    this.removeSlot(slots[1]);
+  }
+
+  private insertSlot(slot: PeerSlot): void {
+    const hit = this.byPrefix.get(slot.t0);
+    if (hit === undefined) this.byPrefix.set(slot.t0, slot);
+    else if (Array.isArray(hit)) hit.push(slot);
+    else this.byPrefix.set(slot.t0, [hit, slot]);
+  }
+
+  private removeSlot(slot: PeerSlot): void {
+    const hit = this.byPrefix.get(slot.t0);
+    if (hit === undefined) return;
+    if (!Array.isArray(hit)) {
+      if (hit === slot) this.byPrefix.delete(slot.t0);
+      return;
+    }
+    const i = hit.indexOf(slot);
+    if (i >= 0) hit.splice(i, 1);
+    if (hit.length === 1) this.byPrefix.set(slot.t0, hit[0]!);
+    else if (hit.length === 0) this.byPrefix.delete(slot.t0);
   }
 
   private handlePacket(sock: Bun.udp.Socket<"buffer">, buf: Buffer, port: number, address: string): void {
     const len = buf.byteLength;
     if (len < DGRAM_HEADER_BYTES || len > DGRAM_MAX_PACKET) return;
 
-    const key = buf.toString("hex", 0, DGRAM_TOKEN_BYTES);
-    const slot = this.byToken.get(key);
+    const hit = this.byPrefix.get(buf.readInt32BE(0));
+    if (hit === undefined) return;
+    const w1 = buf.readInt32BE(4);
+    const w2 = buf.readInt32BE(8);
+    const w3 = buf.readInt32BE(12);
+    let slot: PeerSlot | undefined;
+    if (Array.isArray(hit)) {
+      for (const candidate of hit) {
+        if (candidate.t1 === w1 && candidate.t2 === w2 && candidate.t3 === w3) {
+          slot = candidate;
+          break;
+        }
+      }
+    } else if (hit.t1 === w1 && hit.t2 === w2 && hit.t3 === w3) {
+      slot = hit;
+    }
     if (!slot) return;
 
-    if (!slot.addr || slot.addr.port !== port || slot.addr.address !== address) {
-      slot.addr = { address, port };
+    if (slot.addrHost !== address || slot.addrPort !== port) {
+      slot.addrHost = address;
+      slot.addrPort = port;
     }
 
     const flow = buf[DGRAM_TOKEN_BYTES];
@@ -180,21 +228,20 @@ export class BunUdpRelay {
     if (flow !== FLOW_VIDEO && flow !== FLOW_CONTROL && flow !== FLOW_AUDIO) return;
 
     const peer = slot.peer;
-    const dst = peer?.addr;
-    if (!dst) return;
+    if (!peer || peer.addrHost === undefined) return;
 
     if (!slot.onForward(slot.role, len)) return;
 
     buf.set(peer.tokenBytes, 0);
     try {
-      sock.send(buf, dst.port, dst.address);
+      sock.send(buf, peer.addrPort, peer.addrHost);
     } catch {
       // ignore transient send failures
     }
   }
 
   close(): void {
-    this.byToken.clear();
+    this.byPrefix.clear();
     this.bySid.clear();
     try {
       this.sock.close();

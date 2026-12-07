@@ -129,6 +129,16 @@ class BunStreamSock implements SlotSock {
       this.close(1013, "backpressure");
       return;
     }
+    const c = this.controller;
+    if (c && this.head === this.outbox.length && (c.desiredSize ?? 0) > 0) {
+      // Nothing queued ahead of it and room to send: straight to the stream.
+      try {
+        c.enqueue(encoded);
+      } catch {
+        this.closeController();
+      }
+      return;
+    }
     this.outbox.push(encoded);
     this.queuedBytes += encoded.byteLength;
     this.drain();
@@ -218,7 +228,7 @@ class BunStreamSock implements SlotSock {
     if (this.cleaned) return;
     this.cleaned = true;
     this.dead = true;
-    this.slot.socks.delete(this);
+    this.slot.removeSock(this);
     this.slot.engine.onClose(this);
     this.slot.checkIdle();
   }
@@ -272,6 +282,8 @@ interface SockData {
 
 class Slot {
   readonly socks = new Set<SlotSock>();
+  /** The same sockets by tag, so a lookup by `c:<sid>` does not scan every socket of the host. */
+  private readonly byTag = new Map<string, Set<SlotSock>>();
   readonly engine: Engine;
   private timer?: ReturnType<typeof setTimeout>;
 
@@ -285,8 +297,17 @@ class Slot {
   ) {
     const platform: Platform = {
       now: () => Date.now(),
-      sockets: (tag) => [...this.socks].filter((s) => !s.dead && s.tags.includes(tag)),
-      allSockets: () => [...this.socks].filter((s) => !s.dead),
+      sockets: (tag) => {
+        const out: SlotSock[] = [];
+        const set = this.byTag.get(tag);
+        if (set) for (const s of set) if (!s.dead) out.push(s);
+        return out;
+      },
+      allSockets: () => {
+        const out: SlotSock[] = [];
+        for (const s of this.socks) if (!s.dead) out.push(s);
+        return out;
+      },
       setAlarm: (at) => {
         clearTimeout(this.timer);
         this.timer = at === null ? undefined : setTimeout(() => void this.alarm(), Math.max(0, at - Date.now()));
@@ -299,6 +320,25 @@ class Slot {
       ...(dgram ? { dgram } : {}),
     };
     this.engine = new Engine(platform, cfg);
+  }
+
+  addSock(sock: SlotSock): void {
+    this.socks.add(sock);
+    for (const tag of sock.tags) {
+      let set = this.byTag.get(tag);
+      if (!set) this.byTag.set(tag, (set = new Set()));
+      set.add(sock);
+    }
+  }
+
+  removeSock(sock: SlotSock): void {
+    this.socks.delete(sock);
+    for (const tag of sock.tags) {
+      const set = this.byTag.get(tag);
+      if (!set) continue;
+      set.delete(sock);
+      if (set.size === 0) this.byTag.delete(tag);
+    }
   }
 
   private async alarm(): Promise<void> {
@@ -379,13 +419,13 @@ export function createBunRelay(opts: BunRelayOptions) {
         if (route.transport === "stream") {
           server.timeout(req, 0);
           const sock = new BunStreamSock(tags, att, slot, req, after);
-          slot.socks.add(sock);
+          slot.addSock(sock);
           return sock.createResponse();
         }
         const sock = new BunSock(tags, att, after);
-        slot.socks.add(sock);
+        slot.addSock(sock);
         if (!server.upgrade(req, { data: { slot, sock } })) {
-          slot.socks.delete(sock);
+          slot.removeSock(sock);
           return jsonResponse(400, { reason: "bad_request" });
         }
         return UPGRADED;
@@ -422,7 +462,7 @@ export function createBunRelay(opts: BunRelayOptions) {
     close(ws) {
       const { slot, sock } = ws.data;
       sock.dead = true;
-      slot.socks.delete(sock);
+      slot.removeSock(sock);
       slot.engine.onClose(sock);
       slot.checkIdle();
     },

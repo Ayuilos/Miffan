@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -157,12 +158,54 @@ func loadConfig(p dataPaths) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseConfig(raw)
+}
+
+func parseConfig(raw []byte) (*config, error) {
 	var c config
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, fmt.Errorf("config.json is not valid JSON: %w", err)
 	}
 	c.migrate()
 	return &c, nil
+}
+
+// rawConfigCache keeps the bytes of config.json while the file is unchanged (same file, size and
+// modification time), so a session handshake does not read the disk. Every caller still parses its
+// own copy, and a file written within the last second is never cached (its timestamp could not tell
+// two writes apart). saveConfig replaces the file by rename, which changes its identity.
+var rawConfigCache struct {
+	mu   sync.Mutex
+	path string
+	info os.FileInfo
+	raw  []byte
+}
+
+// loadConfigCached is loadConfig for the hot path of a session handshake.
+func loadConfigCached(p dataPaths) (*config, error) {
+	path := p.config()
+	info, err := os.Stat(path)
+	if err != nil {
+		return loadConfig(p)
+	}
+	rawConfigCache.mu.Lock()
+	if c := &rawConfigCache; c.path == path && c.info != nil && os.SameFile(c.info, info) &&
+		c.info.ModTime().Equal(info.ModTime()) && c.info.Size() == info.Size() {
+		raw := c.raw
+		rawConfigCache.mu.Unlock()
+		return parseConfig(raw)
+	}
+	rawConfigCache.mu.Unlock()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if time.Since(info.ModTime()) > time.Second && int64(len(raw)) == info.Size() {
+		rawConfigCache.mu.Lock()
+		rawConfigCache.path, rawConfigCache.info, rawConfigCache.raw = path, info, raw
+		rawConfigCache.mu.Unlock()
+	}
+	return parseConfig(raw)
 }
 
 // migrate turns a 1.0 single-relay config into the relay list.

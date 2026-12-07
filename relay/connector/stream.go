@@ -87,7 +87,7 @@ func (b *streamBodyReader) Close() error               { return b.c.Close() }
 // streamConn implements relayConn over a bidirectional HTTP stream (POST application/x-miffan-relay-v1).
 type streamConn struct {
 	cancel context.CancelFunc
-	pw     *io.PipeWriter
+	pw     streamWriteCloser
 	body   io.ReadCloser
 
 	wmu           sync.Mutex
@@ -100,15 +100,28 @@ type streamConn struct {
 	readDeadline time.Time
 	rdWake       chan struct{}
 	frames       chan streamReadItem
+	rtimer       *time.Timer // reused by ReadMessage, which has one caller at a time
 }
 
-func newStreamConn(cancel context.CancelFunc, pw *io.PipeWriter, body io.ReadCloser) *streamConn {
+// streamWriteCloser is the write side of the request body: an *io.PipeWriter, or an asyncStreamPipe.
+type streamWriteCloser interface {
+	Write(p []byte) (int, error)
+	Close() error
+	CloseWithError(err error) error
+}
+
+// frameWriter is implemented by writers that take a whole frame without the caller building it first.
+type frameWriter interface {
+	WriteFrame(typ byte, payload []byte, deadlineNano int64) error
+}
+
+func newStreamConn(cancel context.CancelFunc, pw streamWriteCloser, body io.ReadCloser) *streamConn {
 	sc := &streamConn{
 		cancel: cancel,
 		pw:     pw,
 		body:   body,
 		rdWake: make(chan struct{}, 1),
-		frames: make(chan streamReadItem, 8),
+		frames: make(chan streamReadItem, 64),
 	}
 	go sc.readLoop()
 	return sc
@@ -231,6 +244,20 @@ func (s *streamConn) ReadMessage() (int, []byte, error) {
 		dl := s.readDeadline
 		s.rmu.Unlock()
 
+		if !dl.IsZero() && time.Until(dl) <= 0 {
+			// Go's net.Conn returns a timeout at once when the deadline has passed.
+			return 0, nil, os.ErrDeadlineExceeded
+		}
+		// A frame that is already there needs no timer.
+		select {
+		case item, ok := <-s.frames:
+			if !ok {
+				return 0, nil, io.EOF
+			}
+			return item.kind, item.data, item.err
+		default:
+		}
+
 		if dl.IsZero() {
 			select {
 			case item, ok := <-s.frames:
@@ -245,21 +272,24 @@ func (s *streamConn) ReadMessage() (int, []byte, error) {
 
 		wait := time.Until(dl)
 		if wait <= 0 {
-			// Consume an already-buffered frame if present? No: Go net.Conn returns timeout immediately when past deadline.
 			return 0, nil, os.ErrDeadlineExceeded
 		}
-		timer := time.NewTimer(wait)
+		if s.rtimer == nil {
+			s.rtimer = time.NewTimer(wait)
+		} else {
+			s.rtimer.Reset(wait)
+		}
 		select {
 		case item, ok := <-s.frames:
-			timer.Stop()
+			s.rtimer.Stop()
 			if !ok {
 				return 0, nil, io.EOF
 			}
 			return item.kind, item.data, item.err
-		case <-timer.C:
+		case <-s.rtimer.C:
 			return 0, nil, os.ErrDeadlineExceeded
 		case <-s.rdWake:
-			timer.Stop()
+			s.rtimer.Stop()
 		}
 	}
 }
@@ -311,6 +341,11 @@ func (s *streamConn) WriteMessage(messageType int, data []byte) error {
 		typ = streamTypeBinary
 	default:
 		return fmt.Errorf("unsupported message type %d", messageType)
+	}
+	if fw, ok := s.pw.(frameWriter); ok {
+		s.wmu.Lock()
+		defer s.wmu.Unlock()
+		return fw.WriteFrame(typ, data, s.writeDeadline.Load())
 	}
 	raw := encodeStreamFrameBytes(typ, data)
 	s.wmu.Lock()
@@ -364,6 +399,12 @@ func (p *h3Pool) transportFor(c *relayClient, edge string) *http3.Transport {
 		HandshakeIdleTimeout: 3 * time.Second,
 		KeepAlivePeriod:      20 * time.Second,
 		MaxIdleTimeout:       90 * time.Second,
+		// Wider flow-control windows than quic-go's 512 KiB / 768 KiB start, so a high bandwidth-delay
+		// path (a phone on mobile data far from the relay) is not limited by window updates.
+		InitialStreamReceiveWindow:     2 << 20,
+		MaxStreamReceiveWindow:         16 << 20,
+		InitialConnectionReceiveWindow: 4 << 20,
+		MaxConnectionReceiveWindow:     32 << 20,
 	}
 	dialFn := c.env.quicDial
 	tr := &http3.Transport{

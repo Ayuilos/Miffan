@@ -182,6 +182,30 @@ describe("rate window", () => {
   });
 });
 
+describe("rate window running totals", () => {
+  test("repeated adds in one second, rollover, and a clock that goes back", () => {
+    const w = new RateWindow();
+    const t0 = 2_000_000_000;
+    for (let i = 0; i < 5; i++) w.add(t0 + i * 100, 10);
+    expect(w.total(t0 + 900)).toBe(50);
+    expect(w.frameCount(t0 + 900)).toBe(5);
+    expect(w.wouldExceed(t0 + 900, 10, 59)).toBe(true);
+    expect(w.wouldExceed(t0 + 900, 10, 60)).toBe(false);
+    expect(w.wouldExceed(t0 + 900, 0, 0, 5)).toBe(true);
+    w.add(t0 + 5000, 7);
+    expect(w.total(t0 + 5000)).toBe(57);
+    expect(w.frameCount(t0 + 5000)).toBe(6);
+    // The first second has left the window ten seconds later; the second one has not.
+    expect(w.total(t0 + 10_000)).toBe(7);
+    expect(w.frameCount(t0 + 10_000)).toBe(1);
+    // Asking about an earlier time sees what was in the window then.
+    expect(w.total(t0 + 900)).toBe(57);
+    w.add(t0 + 20_000, 3);
+    expect(w.total(t0 + 20_000)).toBe(3);
+    expect(w.frameCount(t0 + 20_000)).toBe(1);
+  });
+});
+
 describe("ledger", () => {
   const fresh = () => sqlite(new Database(":memory:"));
 

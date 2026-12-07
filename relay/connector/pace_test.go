@@ -279,3 +279,78 @@ func TestReadFrameReturnsDataBeforeError(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLowLatencyFramerSendsAtOnceAfterAQuietSpell(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	var wrote time.Time
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		wrote = time.Now()
+		_, _ = b.Write([]byte("x"))
+	}()
+	buf := make([]byte, maxBinaryFrame)
+	n, err := newLowLatencyFramer().read(a, buf)
+	if err != nil || n != 1 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	// No 2 ms quiet gap to wait out: the frame is back as soon as the byte is.
+	if d := time.Since(wrote); d > 5*time.Millisecond {
+		t.Fatalf("frame left %s after the byte", d)
+	}
+}
+
+func TestLowLatencyFramerCapsAStreamsFrameRate(t *testing.T) {
+	local, sshd := tcpPair(t)
+	go func() {
+		end := time.Now().Add(time.Second)
+		chunk := make([]byte, 200)
+		for time.Now().Before(end) {
+			_, _ = sshd.Write(chunk)
+			time.Sleep(time.Millisecond)
+		}
+		sshd.Close()
+	}()
+	f := newLowLatencyFramer()
+	buf := make([]byte, maxBinaryFrame)
+	frames := 0
+	start := time.Now()
+	for {
+		n, err := f.read(local.(*net.TCPConn), buf)
+		if n > 0 {
+			frames++
+		}
+		if err != nil {
+			break
+		}
+	}
+	// The relay allows 6000 frames per 10 s; a stream stays well under it.
+	if rate := float64(frames) / time.Since(start).Seconds(); rate > 500 {
+		t.Fatalf("%.0f frames/s", rate)
+	}
+}
+
+func TestLowLatencyFramerDoesNotHoldBigData(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	payload := bytes.Repeat([]byte{7}, 200<<10)
+	go func() { _, _ = b.Write(payload); b.Close() }()
+	buf := make([]byte, maxBinaryFrame)
+	total := 0
+	f := newLowLatencyFramer()
+	for {
+		n, err := f.read(a, buf)
+		if n > maxBinaryFrame {
+			t.Fatalf("frame of %d bytes", n)
+		}
+		total += n
+		if err != nil {
+			break
+		}
+	}
+	if total != len(payload) {
+		t.Fatalf("got %d of %d bytes", total, len(payload))
+	}
+}

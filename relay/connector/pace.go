@@ -134,6 +134,13 @@ func newFramer() *framer {
 	return &framer{now: time.Now, quietGap: quietGap, quietMax: quietMax, streamGap: streamGap, streamWait: streamWindow}
 }
 
+// newLowLatencyFramer is for a relay that does not bill per frame: after a quiet spell data leaves at
+// once, and only output that keeps coming within 2 ms of the previous frame is collected for up to
+// 2 ms, which keeps a stream under about 500 frames per second (the relay allows 600).
+func newLowLatencyFramer() *framer {
+	return &framer{now: time.Now, streamGap: 2 * time.Millisecond, streamWait: 2 * time.Millisecond}
+}
+
 // read reads one outgoing frame from r into buf (len(buf) is the frame limit). The first Read blocks for
 // as long as there is nothing to send. What happens next depends on how recently the previous frame
 // left:
@@ -154,6 +161,9 @@ func (f *framer) read(r deadlineReader, buf []byte) (int, error) {
 	}
 	first := f.now()
 	stream := !f.lastSent.IsZero() && first.Sub(f.lastSent) < f.streamGap
+	if !stream && f.quietMax <= 0 {
+		return n, nil // an unmetered relay: after a quiet spell the frame leaves at once
+	}
 	limit := len(buf)
 	if limit > coalesceBelow {
 		limit = coalesceBelow
