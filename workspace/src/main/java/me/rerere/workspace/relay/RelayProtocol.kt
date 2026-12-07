@@ -98,6 +98,7 @@ internal data class RelayText(
     val reason: String? = null,
     val hostPub: String? = null,
     val ephPub: String? = null,
+    val hostCert: String? = null,
     val hostSig: String? = null,
 )
 
@@ -107,6 +108,7 @@ internal data class RelayAuth(
     val device: String,
     val sig: String,
     val ephPub: String? = null,
+    val clientCert: String? = null,
     val p2pSig: String? = null,
 )
 
@@ -120,6 +122,7 @@ enum class RelayChannel(val wire: String) {
     CONTROL("control"),
     MEDIA("media"),
     MEDIA_DGRAM("media-dgram"),
+    P2P("p2p"),
 }
 
 /**

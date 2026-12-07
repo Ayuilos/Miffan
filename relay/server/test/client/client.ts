@@ -52,7 +52,7 @@ export interface Usage {
 export interface OpenMsg {
   t: "open";
   sid: string;
-  ch: "control" | "media" | "media-dgram";
+  ch: "control" | "media" | "media-dgram" | "p2p";
   pace: { kbps: number; burstKb: number };
   udp?: UdpSpec;
 }
@@ -60,7 +60,7 @@ export interface OpenMsg {
 export interface ReadyMsg {
   t: "ready";
   sid: string;
-  ch: "control" | "media" | "media-dgram";
+  ch: "control" | "media" | "media-dgram" | "p2p";
   pace: { kbps: number; burstKb: number };
   capabilities?: Capabilities;
   policy: Record<string, any>;
@@ -131,7 +131,7 @@ export class HostControl {
 export async function connectApp(
   base: string,
   hostId: string,
-  ch: "control" | "media" | "media-dgram",
+  ch: "control" | "media" | "media-dgram" | "p2p",
   opts?: Opts,
 ): Promise<{ conn: Conn; open?: undefined }> {
   const conn = await Conn.open(wsUrl(base, `/v1/connect/${hostId}?ch=${ch}`), auth(opts));
@@ -149,7 +149,7 @@ export interface Session {
 /** Full session setup: app connects, connector gets `open` and attaches, app gets `ready`. */
 export async function openSession(
   host: HostControl,
-  ch: "control" | "media" | "media-dgram" = "control",
+  ch: "control" | "media" | "media-dgram" | "p2p" = "control",
   opts?: Opts,
 ): Promise<Session> {
   const { conn: app } = await connectApp(host.base, host.hostId, ch, opts);

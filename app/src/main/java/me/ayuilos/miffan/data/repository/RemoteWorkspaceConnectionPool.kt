@@ -43,6 +43,7 @@ internal class RemoteWorkspaceConnectionPool<T : Closeable>(
         var openJob: Job? = null
         var idleJob: Job? = null
         var idleGeneration = 0L
+        var retireWhenIdle = false
     }
 
     private val lock = Any()
@@ -74,7 +75,10 @@ internal class RemoteWorkspaceConnectionPool<T : Closeable>(
             closed = true
             if (entries[entry.identity.workspaceId] !== entry) return@synchronized
             entry.references--
-            if (entry.references == 0) scheduleIdle(entry)
+            if (entry.references == 0) {
+                if (entry.retireWhenIdle) evict(entry, RemoteConnectionStatus.DISCONNECTED)
+                else scheduleIdle(entry)
+            }
         }
     }
 
@@ -169,6 +173,20 @@ internal class RemoteWorkspaceConnectionPool<T : Closeable>(
         }
     }
 
+    /**
+     * Closes idle sessions matching [predicate] immediately, and marks currently leased matching
+     * sessions to be closed as soon as their last lease is released (e.g. upgrading a relay SSH
+     * session to a newly established P2P QUIC tunnel without disrupting in-flight calls).
+     */
+    fun retireWhenIdle(predicate: (T) -> Boolean) = synchronized(lock) {
+        entries.values.toList().forEach { entry ->
+            if (entry.session?.let(predicate) == true) {
+                if (entry.references == 0) evict(entry, RemoteConnectionStatus.DISCONNECTED)
+                else entry.retireWhenIdle = true
+            }
+        }
+    }
+
     /** A failed operation may only retire the exact session on which it ran. */
     fun connectionLost(workspaceId: String, session: T) = synchronized(lock) {
         entries[workspaceId]?.takeIf { it.session === session }?.let {
@@ -187,7 +205,7 @@ internal class RemoteWorkspaceConnectionPool<T : Closeable>(
         if (entries[entry.identity.workspaceId] !== entry) return@synchronized
         entry.references--
         if (entry.references == 0) {
-            if (entry.session == null) evict(entry, RemoteConnectionStatus.DISCONNECTED)
+            if (entry.session == null || entry.retireWhenIdle) evict(entry, RemoteConnectionStatus.DISCONNECTED)
             else scheduleIdle(entry)
         }
     }

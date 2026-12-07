@@ -65,6 +65,13 @@ func (i *identity) signP2pHost(hostID, sid, ch, nonce, hostEphPubB64 string) str
 	return b64u.EncodeToString(ed25519.Sign(i.priv, []byte(msg)))
 }
 
+// signP2pHostWithCert binds both the host's ephemeral X25519 key and ephemeral QUIC certificate
+// SHA-256 fingerprint to a `ch=p2p` session (PROTOCOL §5.7).
+func (i *identity) signP2pHostWithCert(hostID, sid, ch, nonce, hostEphPubB64, hostCertB64 string) string {
+	msg := p2pHostSigPrefix + hostID + "\n" + sid + "\n" + ch + "\n" + nonce + "\n" + hostEphPubB64 + "\n" + hostCertB64
+	return b64u.EncodeToString(ed25519.Sign(i.priv, []byte(msg)))
+}
+
 // loadIdentity reads host.key. A missing file is reported as os.ErrNotExist.
 func loadIdentity(paths dataPaths) (*identity, error) {
 	seed, err := os.ReadFile(paths.hostKey())
@@ -141,5 +148,21 @@ func verifyP2pClientSig(pub *ecdsa.PublicKey, hostID, sid, ch, nonce, hostEphPub
 		return false
 	}
 	digest := sha256.Sum256(p2pClientMessage(hostID, sid, ch, nonce, hostEphPubB64, clientEphPubB64))
+	return ecdsa.VerifyASN1(pub, digest[:], sig)
+}
+
+// p2pClientMessageWithCerts is what an App signs for `ch=p2p` (PROTOCOL §5.7).
+func p2pClientMessageWithCerts(hostID, sid, ch, nonce, hostEphPubB64, clientEphPubB64, hostCertB64, clientCertB64 string) []byte {
+	return []byte(p2pClientSigPrefix + hostID + "\n" + sid + "\n" + ch + "\n" + nonce + "\n" +
+		hostEphPubB64 + "\n" + clientEphPubB64 + "\n" + hostCertB64 + "\n" + clientCertB64)
+}
+
+// verifyP2pClientSigWithCerts checks an ECDSA P-256 / SHA-256 DER signature over p2pClientMessageWithCerts.
+func verifyP2pClientSigWithCerts(pub *ecdsa.PublicKey, hostID, sid, ch, nonce, hostEphPubB64, clientEphPubB64, hostCertB64, clientCertB64, sigB64 string) bool {
+	sig, err := b64u.DecodeString(sigB64)
+	if err != nil || len(sig) == 0 || len(sig) > 80 {
+		return false
+	}
+	digest := sha256.Sum256(p2pClientMessageWithCerts(hostID, sid, ch, nonce, hostEphPubB64, clientEphPubB64, hostCertB64, clientCertB64))
 	return ecdsa.VerifyASN1(pub, digest[:], sig)
 }

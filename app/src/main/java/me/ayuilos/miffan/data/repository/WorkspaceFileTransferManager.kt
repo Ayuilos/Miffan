@@ -61,6 +61,7 @@ data class WorkspaceFileTransfer(
     val bytesPerSecond: Long = 0L,
     val channel: RemoteTransferChannel = RemoteTransferChannel.SFTP,
     val relayMedia: Boolean = false,
+    val p2pDirect: Boolean = false,
     val startedAtMillis: Long = System.currentTimeMillis(),
     val finishedAtMillis: Long? = null,
     val errorMessage: String? = null,
@@ -411,6 +412,7 @@ class WorkspaceFileTransferManager(
             var lastUiPublishNanos = 0L
             var lastChannel = initial.channel
             var lastRelayMedia = initial.relayMedia
+            var lastP2pDirect = initial.p2pDirect
             var lastTotal = initial.totalBytes
             var latestBytes = 0L
 
@@ -421,11 +423,13 @@ class WorkspaceFileTransferManager(
                 val resolvedTotal = progress.totalBytes?.takeIf { it > 0L } ?: lastTotal
                 val metaChanged = progress.channel != lastChannel ||
                     progress.relayMedia != lastRelayMedia ||
+                    progress.p2pDirect != lastP2pDirect ||
                     resolvedTotal != lastTotal
                 if (metaChanged || now - lastUiPublishNanos >= PROGRESS_UI_INTERVAL_NANOS) {
                     lastUiPublishNanos = now
                     lastChannel = progress.channel
                     lastRelayMedia = progress.relayMedia
+                    lastP2pDirect = progress.p2pDirect
                     lastTotal = resolvedTotal
                     updateTransfer(transferId) { current ->
                         if (!current.isActive) current else current.copy(
@@ -434,6 +438,7 @@ class WorkspaceFileTransferManager(
                             bytesPerSecond = speed,
                             channel = progress.channel,
                             relayMedia = progress.relayMedia,
+                            p2pDirect = progress.p2pDirect,
                         )
                     }
                 }

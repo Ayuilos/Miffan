@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -90,8 +91,15 @@ func (c *connector) session(ctx context.Context, l *link, sid, ch string, p pace
 	}
 	nonce := b64u.EncodeToString(nonceRaw)
 	p2pUdp := ch == "media-dgram" && l.p2pCapable() == "udp"
+	p2pQuic := ch == "p2p" && l.p2pCapable() != ""
+	if ch == "p2p" && !p2pQuic {
+		closeWith(closeError, "p2p_unsupported")
+		return
+	}
 	var hostEphPriv *ecdh.PrivateKey
 	var hostEphPubB64 string
+	var hostQuicCert tls.Certificate
+	var hostQuicCertB64 string
 	challengeMsg := map[string]any{"t": "challenge", "v": 1, "nonce": nonce}
 	if p2pUdp {
 		if priv, err := ecdh.X25519().GenerateKey(rand.Reader); err == nil {
@@ -101,6 +109,25 @@ func (c *connector) session(ctx context.Context, l *link, sid, ch string, p pace
 			challengeMsg["ephPub"] = hostEphPubB64
 			challengeMsg["hostSig"] = c.id.signP2pHost(c.id.hostID, sid, ch, nonce, hostEphPubB64)
 		}
+	} else if p2pQuic {
+		priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			closeWith(closeError, "internal")
+			return
+		}
+		cert, certHash, err := generateEphemeralQuicCert()
+		if err != nil {
+			closeWith(closeError, "internal")
+			return
+		}
+		hostEphPriv = priv
+		hostEphPubB64 = b64u.EncodeToString(priv.PublicKey().Bytes())
+		hostQuicCert = cert
+		hostQuicCertB64 = b64u.EncodeToString(certHash[:])
+		challengeMsg["hostPub"] = b64u.EncodeToString(c.id.pub())
+		challengeMsg["ephPub"] = hostEphPubB64
+		challengeMsg["hostCert"] = hostQuicCertB64
+		challengeMsg["hostSig"] = c.id.signP2pHostWithCert(c.id.hostID, sid, ch, nonce, hostEphPubB64, hostQuicCertB64)
 	}
 	ws.SetReadLimit(maxTextFrame)
 	if err := writeText(challengeMsg); err != nil {
@@ -149,7 +176,43 @@ func (c *connector) session(ctx context.Context, l *link, sid, ch string, p pace
 		return
 	}
 	var p2pSessionKeys *p2pKeys
-	if hostEphPriv != nil && (msg.EphPub != "" || msg.P2pSig != "") {
+	var expectedClientCert [32]byte
+	if p2pQuic {
+		clientEphRaw, decEphErr := b64u.DecodeString(msg.EphPub)
+		clientCertRaw, decCertErr := b64u.DecodeString(msg.ClientCert)
+		var shared []byte
+		var ecdhErr error
+		if decEphErr == nil && len(clientEphRaw) == 32 &&
+			decCertErr == nil && len(clientCertRaw) == 32 &&
+			verifyP2pClientSigWithCerts(
+				devicePub, c.id.hostID, sid, ch, nonce,
+				hostEphPubB64, msg.EphPub, hostQuicCertB64, msg.ClientCert, msg.P2pSig,
+			) {
+			copy(expectedClientCert[:], clientCertRaw)
+			var remotePub *ecdh.PublicKey
+			remotePub, ecdhErr = ecdh.X25519().NewPublicKey(clientEphRaw)
+			if ecdhErr == nil {
+				shared, ecdhErr = hostEphPriv.ECDH(remotePub)
+			}
+		} else {
+			ecdhErr = errors.New("invalid p2p quic client auth")
+		}
+		if ecdhErr != nil {
+			c.limiter.fail(deviceID)
+			c.log.printf("session %s: device refused (bad p2p quic signature)", short)
+			_ = writeText(map[string]string{"t": "denied", "reason": reasonBadSignature})
+			closeWith(closeDenied, "denied")
+			return
+		}
+		derived, kerr := deriveP2pKeys(shared, c.id.hostID, sid, ch, nonce)
+		if kerr != nil {
+			c.limiter.fail(deviceID)
+			_ = writeText(map[string]string{"t": "denied", "reason": reasonBadSignature})
+			closeWith(closeDenied, "denied")
+			return
+		}
+		p2pSessionKeys = derived
+	} else if hostEphPriv != nil && (msg.EphPub != "" || msg.P2pSig != "") {
 		clientEphRaw, decErr := b64u.DecodeString(msg.EphPub)
 		var shared []byte
 		var ecdhErr error
@@ -186,6 +249,10 @@ func (c *connector) session(ctx context.Context, l *link, sid, ch string, p pace
 	target, err := validateTarget(cfg.Target)
 	if err != nil {
 		closeWith(closeError, "internal")
+		return
+	}
+	if ch == "p2p" {
+		c.sessionP2pQuic(ctx, client, ws, &wmu, closeWith, short, deviceID, start, target, udpInfo, p2pSessionKeys, hostQuicCert, expectedClientCert)
 		return
 	}
 	// 4. the only place a connection to the local machine is made, and only to the configured target.

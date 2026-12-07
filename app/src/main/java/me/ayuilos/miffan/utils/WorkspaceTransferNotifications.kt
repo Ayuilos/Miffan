@@ -120,7 +120,9 @@ internal object WorkspaceTransferNotifications {
                 if (primary.bytesPerSecond > 0L) {
                     add("${Formatter.formatShortFileSize(context, primary.bytesPerSecond)}/s")
                 }
-                if (primary.relayMedia) {
+                if (primary.p2pDirect) {
+                    add(context.getString(R.string.workspace_screen_p2p_direct_badge))
+                } else if (primary.relayMedia) {
                     add(context.getString(R.string.workspace_transfer_badge_relay_media))
                 }
                 if (primary.channel == RemoteTransferChannel.SSH_GZIP_STREAM) {

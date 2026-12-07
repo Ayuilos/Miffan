@@ -43,7 +43,9 @@ import me.rerere.workspace.relay.RelayDatagramSession
 import me.rerere.workspace.relay.RelayEndpoint
 import me.rerere.workspace.relay.RelayException
 import me.rerere.workspace.relay.RelayIds
+import me.rerere.workspace.relay.RelayP2pQuicTunnel
 import me.rerere.workspace.relay.RelayPolicy
+import me.rerere.workspace.relay.RelayReady
 import me.rerere.workspace.relay.RelaySocket
 import me.ayuilos.miffan.data.repository.relay.RelayProbe
 import me.ayuilos.miffan.data.db.entity.encodeRemoteHostAddresses
@@ -120,14 +122,16 @@ class WorkspaceRepository(
 ) {
     private val localWorkspaceCreator = LocalWorkspaceCreator(dao, manager)
     private val remoteRuntime = RemoteWorkspaceRuntimeTracker()
+    private val p2pPool = relayAccess?.let { RemoteHostP2pPool(it.client) }
     private val remoteConnections = RemoteWorkspaceConnectionPool<RemoteWorkspaceSession>(
         connected = { it.isConnected },
     ).also { pool ->
         // On another network the computer may be reachable directly again (back home): idle relay
-        // sessions close, so the next use races the direct addresses afresh.
+        // and P2P QUIC sessions close, so the next use races the direct addresses afresh.
         relayAccess?.network?.watch {
             relayAccess.client.forgetEdges()
-            pool.retireIdle { it.route is RemoteRoute.Relay }
+            p2pPool?.onNetworkChanged()
+            pool.retireIdle { it.route is RemoteRoute.Relay || it.route is RemoteRoute.P2pQuic }
             // Sessions in use most likely died with the old network: find out now (in the
             // background), so their users reconnect at once rather than after missed pongs.
             relayAccess.client.checkLiveSessions()
@@ -251,10 +255,16 @@ class WorkspaceRepository(
         var directAddress: RemoteHostAddress? = null
         // Through a relay only key sign-in is used: a password never leaves for a path through a third party.
         val relay = host.relay?.takeIf { it.enabled && relayAccess != null && config.authentication is RemoteAuthentication.PrivateKey }
-        val addresses = host.connectionAddresses
+        val networkKey = relayAccess?.network?.current()
+        val discoveredAddresses = if (networkKey != null) p2pPool?.discoveredAddresses(host.id, networkKey).orEmpty() else emptyList()
+        val addresses = if (discoveredAddresses.isEmpty()) {
+            host.connectionAddresses
+        } else {
+            (host.connectionAddresses + discoveredAddresses).distinctBy { "${it.host}:${it.port}" }
+        }
         val (session, winner) = if (addresses.isEmpty()) {
             val activeRelay = requireNotNull(relay) { workspaceStrings.getString(R.string.workspace_error_host_address_required) }
-            openThroughRelay(host.id, activeRelay, config, RelayChannel.CONTROL) to RouteWinner.RELAY
+            openThroughP2pOrRelay(host.id, activeRelay, config, RelayChannel.CONTROL) to RouteWinner.RELAY
         } else {
             raceRoutes(
                 direct = {
@@ -273,7 +283,7 @@ class WorkspaceRepository(
                     directAddress = address
                     opened
                 },
-                relay = relay?.let { { openThroughRelay(host.id, relay, config, RelayChannel.CONTROL) } },
+                relay = relay?.let { { openThroughP2pOrRelay(host.id, relay, config, RelayChannel.CONTROL) } },
                 relayHeadStartMillis = if (host.lastViaRelay) RELAY_HEAD_START_AFTER_RELAY_MILLIS else RELAY_HEAD_START_MILLIS,
                 close = { withContext(NonCancellable + Dispatchers.IO) { it.close() } },
                 preferError = { direct, relayError -> if (isRemoteNetworkFailure(direct)) relayError else direct },
@@ -286,7 +296,13 @@ class WorkspaceRepository(
                     directAddress?.let { recordSuccessfulAddress(host, it) }
                     if (host.relay != null) directRelayHosts.tryEmit(host.id)
                 }
-                RouteWinner.RELAY -> recordRelaySuccess(host)
+                RouteWinner.RELAY -> {
+                    recordRelaySuccess(host)
+                    val relayRoute = session.route as? RemoteRoute.Relay
+                    if (relay != null && relayRoute != null && relayRoute.socket.ready.capabilities?.p2p != null) {
+                        scheduleHostP2pUpgrade(host.id, relay)
+                    }
+                }
             }
             onOpened(session)
             return session
@@ -356,6 +372,89 @@ class WorkspaceRepository(
         }.also { session -> (session.route as? RemoteRoute.Relay)?.let { access.record(hostId, it.socket.ready) } }
     }
 
+    /** Opens an SSH session over an already-punched host-level P2P QUIC tunnel. */
+    private suspend fun openThroughP2pQuic(
+        relay: RemoteHostRelay,
+        config: RemoteHostConfig,
+        tunnel: RelayP2pQuicTunnel,
+        ready: RelayReady,
+        sameHostAs: RemoteWorkspaceSession? = null,
+    ): RemoteWorkspaceSession {
+        val factory = tunnel.jschSocketFactory()
+        return openGuarded {
+            remoteTransport.open(
+                config.copy(host = relay.hostId, port = 22),
+                timeoutMillis = RELAY_SSH_TIMEOUT_MILLIS,
+                socketFactory = factory,
+                keepAlive = false,
+                route = { RemoteRoute.P2pQuic(relay.endpoint, relay.hostId, ready, tunnel) },
+                fewerRoundTrips = true,
+                sameHostAs = sameHostAs,
+            )
+        }
+    }
+
+    /** Uses a live P2P QUIC tunnel when available for [hostId], falling back instantly to relay on failure. */
+    private suspend fun openThroughP2pOrRelay(
+        hostId: String,
+        relay: RemoteHostRelay,
+        config: RemoteHostConfig,
+        channel: RelayChannel,
+        sameHostAs: RemoteWorkspaceSession? = null,
+    ): RemoteWorkspaceSession {
+        val pool = p2pPool
+        val access = relayAccess
+        if (pool != null && access != null) {
+            val networkKey = access.network.current()
+            val live = pool.liveEntry(hostId, networkKey)
+            if (live != null) {
+                try {
+                    return openThroughP2pQuic(relay, config, live.tunnel, live.ready, sameHostAs)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    Log.d(TAG, "P2P QUIC SSH open failed for host=$hostId; falling back to relay: ${error.message}")
+                    pool.evict(hostId, live.tunnel)
+                }
+            }
+        }
+        return openThroughRelay(hostId, relay, config, channel, sameHostAs)
+    }
+
+    private fun scheduleHostP2pUpgrade(hostId: String, relay: RemoteHostRelay) {
+        val access = relayAccess ?: return
+        val pool = p2pPool ?: return
+        val networkKey = access.network.current()
+        pool.scheduleUpgrade(
+            hostId = hostId,
+            relay = relay,
+            signerProvider = { access.deviceKeys.signer() },
+            networkKey = networkKey,
+            onUpgraded = {
+                remoteConnections.retireWhenIdle { it.route is RemoteRoute.Relay }
+            },
+        )
+    }
+
+    /**
+     * Returns a live P2P QUIC tunnel for [hostId], automatically triggering a fresh `ch=p2p`
+     * negotiation (subject to 30s failure backoff) if the previous tunnel died or was evicted.
+     */
+    private suspend fun ensureHostP2pTunnel(
+        hostId: String,
+        relay: RemoteHostRelay,
+        ready: RelayReady,
+        waitMillis: Long,
+    ): RemoteHostP2pPool.LiveP2pTunnel? {
+        if (ready.capabilities?.p2p == null) return null
+        val access = relayAccess ?: return null
+        val pool = p2pPool ?: return null
+        val networkKey = access.network.current()
+        pool.liveEntry(hostId, networkKey)?.let { return it }
+        scheduleHostP2pUpgrade(hostId, relay)
+        return pool.awaitOrLive(hostId, networkKey, waitMillis = waitMillis)
+    }
+
     /**
      * A second SSH session for screen traffic when [control] runs through a relay, on the relay's
      * media channel (RELAY_PLAN §4). Returns null for a direct session, which carries screen
@@ -364,9 +463,20 @@ class WorkspaceRepository(
      */
     suspend fun openRelayMediaSession(hostId: String, control: RemoteWorkspaceSession): RemoteWorkspaceSession? {
         val route = control.route as? RemoteRoute.Relay ?: return null
-        if (!route.socket.ready.policy.media.allowed) throw RelayException("media_disabled")
         val host = hostDao.getById(hostId) ?: return null
         val relay = host.relay?.takeIf { it.hostId == route.hostId } ?: return null
+        val live = ensureHostP2pTunnel(hostId, relay, route.socket.ready, waitMillis = 1_500L)
+        if (live != null) {
+            try {
+                return openThroughP2pQuic(relay, host.config(), live.tunnel, live.ready, sameHostAs = control)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                Log.d(TAG, "P2P QUIC screen session failed for host=$hostId; falling back to relay media: ${error.message}")
+                p2pPool?.evict(hostId, live.tunnel)
+            }
+        }
+        if (!route.socket.ready.policy.media.allowed) throw RelayException("media_disabled")
         return openThroughRelay(host.id, relay, host.config(), RelayChannel.MEDIA, sameHostAs = control)
     }
 
@@ -394,20 +504,27 @@ class WorkspaceRepository(
         }
     }
 
-    /** True when [control] runs through a relay whose `media` policy and `dgram = "udp"` are enabled. */
+    /** True when [control] is backed by a relay whose `media` policy and `dgram = "udp"` are enabled. */
     fun relaySupportsDatagram(control: RemoteWorkspaceSession): Boolean {
-        val route = control.route as? RemoteRoute.Relay ?: return false
-        return route.socket.ready.policy.media.allowed &&
-            route.socket.ready.capabilities?.dgram == "udp"
+        val ready = when (val route = control.route) {
+            is RemoteRoute.Relay -> route.socket.ready
+            is RemoteRoute.P2pQuic -> route.ready
+            RemoteRoute.Direct -> return false
+        }
+        return ready.policy.media.allowed && ready.capabilities?.dgram == "udp"
     }
 
-    /** Opens a `ch=media-dgram` session alongside [control] for relayed Sunshine UDP streaming. */
+    /** Opens a `ch=media-dgram` session alongside [control] for relayed/P2P Sunshine UDP streaming. */
     suspend fun openRelayDatagramSession(hostId: String, control: RemoteWorkspaceSession): RelayDatagramSession? {
-        val route = control.route as? RemoteRoute.Relay ?: return null
-        if (!route.socket.ready.policy.media.allowed) throw RelayException("media_disabled")
-        if (route.socket.ready.capabilities?.dgram != "udp") throw RelayException("dgram_disabled")
+        val (relayHostId, ready) = when (val route = control.route) {
+            is RemoteRoute.Relay -> route.hostId to route.socket.ready
+            is RemoteRoute.P2pQuic -> route.hostId to route.ready
+            RemoteRoute.Direct -> return null
+        }
+        if (!ready.policy.media.allowed) throw RelayException("media_disabled")
+        if (ready.capabilities?.dgram != "udp") throw RelayException("dgram_disabled")
         val host = hostDao.getById(hostId) ?: return null
-        val relay = host.relay?.takeIf { it.hostId == route.hostId } ?: return null
+        val relay = host.relay?.takeIf { it.hostId == relayHostId } ?: return null
         val access = requireNotNull(relayAccess)
         val signer = withContext(Dispatchers.IO) { access.deviceKeys.signer() }
         val networkKey = access.network.current()
@@ -2059,7 +2176,53 @@ class WorkspaceRepository(
         expectedTarget: WorkspaceToolTargetSnapshot? = null,
         onProgress: ((FileTransferProgress) -> Unit)? = null,
     ) = withRemoteSession(workspace, expectedTarget) { opened, files ->
-        if (files is RemoteWorkspaceSession) {
+        if (files is RemoteWorkspaceSession && opened.route is RemoteRoute.P2pQuic) {
+            runRemoteOperation(opened) {
+                files.exportFile(remoteTargetPath, outputStream, maxBytes) { p ->
+                    onProgress?.invoke(p.copy(p2pDirect = true))
+                }
+            }
+            return@withRemoteSession
+        }
+        if (files is RemoteWorkspaceSession && opened.route is RemoteRoute.Relay) {
+            val relayRoute = opened.route as RemoteRoute.Relay
+            val hostId = workspace.remoteHostId
+            val root = workspace.sshRoot
+            if (hostId != null && root != null) {
+                val host = hostDao.getById(hostId)
+                val relay = host?.relay?.takeIf { it.enabled && it.hostId == relayRoute.hostId }
+                val liveP2p = if (host != null && relay != null) {
+                    ensureHostP2pTunnel(hostId, relay, relayRoute.socket.ready, waitMillis = 2_500L)
+                } else null
+                if (host != null && relay != null && liveP2p != null) {
+                    val p2pSession = try {
+                        openThroughP2pQuic(relay, host.config(root), liveP2p.tunnel, liveP2p.ready, sameHostAs = opened)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        p2pPool?.evict(hostId, liveP2p.tunnel)
+                        null
+                    }
+                    if (p2pSession != null) {
+                        val tracker = CountingWriteTracker(outputStream)
+                        try {
+                            runRemoteOperation(p2pSession) {
+                                p2pSession.exportFile(remoteTargetPath, tracker, maxBytes) { p ->
+                                    onProgress?.invoke(p.copy(p2pDirect = true))
+                                }
+                            }
+                            return@withRemoteSession
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Throwable) {
+                            if (tracker.bytesWritten > 0L) throw error
+                            Log.d(TAG, "P2P QUIC file export failed before first byte; falling back: ${error.message}")
+                        } finally {
+                            withContext(NonCancellable + Dispatchers.IO) { runCatching { p2pSession.close() } }
+                        }
+                    }
+                }
+            }
             val policy = (opened.route as? RemoteRoute.Relay)?.socket?.ready?.policy
             if (policy != null && relayMediaFasterThanControl(policy)) {
                 val knownSize = expectedSizeBytes ?: runCatching {

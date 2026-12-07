@@ -121,11 +121,12 @@ func (l *failureLimiter) prune(now time.Time) {
 }
 
 type authMessage struct {
-	T      string `json:"t"`
-	Device string `json:"device"`
-	Sig    string `json:"sig"`
-	EphPub string `json:"ephPub,omitempty"`
-	P2pSig string `json:"p2pSig,omitempty"`
+	T          string `json:"t"`
+	Device     string `json:"device"`
+	Sig        string `json:"sig"`
+	EphPub     string `json:"ephPub,omitempty"`
+	ClientCert string `json:"clientCert,omitempty"`
+	P2pSig     string `json:"p2pSig,omitempty"`
 }
 
 // verifyAuth decides a handshake. On success it returns the deviceId; otherwise the reason to send in

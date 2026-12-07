@@ -35,7 +35,10 @@ func defaultTiming() timing {
 	}
 }
 
-const maxConcurrentSessions = 16
+const (
+	maxConcurrentSessions   = 16
+	maxConcurrentP2pTunnels = 8
+)
 
 type connector struct {
 	paths   dataPaths
@@ -50,8 +53,9 @@ type connector struct {
 	stateMu sync.Mutex
 	st      stateFile
 
-	sessions chan struct{}
-	wg       sync.WaitGroup
+	sessions   chan struct{}
+	p2pTunnels chan struct{}
+	wg         sync.WaitGroup
 }
 
 // link is the control connection to one relay. The connector keeps one per relay that a paired
@@ -140,8 +144,9 @@ func newConnector(paths dataPaths, id *identity, version string, env netEnv, log
 		timing:   defaultTiming(),
 		limiter:  newFailureLimiter(),
 		jitter:   func(d time.Duration) time.Duration { return d + time.Duration((rand.Float64()*0.4-0.2)*float64(d)) },
-		st:       stateFile{Relays: map[string]state{}},
-		sessions: make(chan struct{}, maxConcurrentSessions),
+		st:         stateFile{Relays: map[string]state{}},
+		sessions:   make(chan struct{}, maxConcurrentSessions),
+		p2pTunnels: make(chan struct{}, maxConcurrentP2pTunnels),
 	}
 }
 
@@ -589,13 +594,16 @@ func (l *link) dialControl(streamCtx, dialCtx context.Context, client *relayClie
 
 func (l *link) startSession(ctx context.Context, sid, ch string, p pace, udpInfo *udpEndpoint) {
 	c := l.c
-	if !sidPattern.MatchString(sid) || (ch != "control" && ch != "media" && ch != "media-dgram") {
+	if !sidPattern.MatchString(sid) || (ch != "control" && ch != "media" && ch != "media-dgram" && ch != "p2p") {
 		c.log.printf("ignoring malformed open message")
 		return
 	}
 	if ch == "media-dgram" && (udpInfo == nil || udpInfo.Port <= 0 || udpInfo.Port > 65535 || udpInfo.Token == "") {
 		c.log.printf("ignoring malformed media-dgram open message")
 		return
+	}
+	if ch == "p2p" && udpInfo != nil && (udpInfo.Port <= 0 || udpInfo.Port > 65535 || udpInfo.Token == "") {
+		udpInfo = nil
 	}
 	select {
 	case c.sessions <- struct{}{}:

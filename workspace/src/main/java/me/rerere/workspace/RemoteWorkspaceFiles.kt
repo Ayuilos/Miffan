@@ -17,6 +17,7 @@ data class FileTransferProgress(
     val totalBytes: Long?,
     val channel: RemoteTransferChannel = RemoteTransferChannel.SFTP,
     val relayMedia: Boolean = false,
+    val p2pDirect: Boolean = false,
 )
 
 /**

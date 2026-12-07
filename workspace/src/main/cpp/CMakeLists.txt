@@ -54,3 +54,17 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 
 target_link_libraries(termux
         log)
+
+set(P2P_OPENSSL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../rdp/build/native/${ANDROID_ABI}")
+add_library(p2pquic SHARED
+        p2p_quic_jni.cpp)
+target_include_directories(p2pquic PRIVATE
+        "${P2P_OPENSSL_DIR}/include")
+target_compile_options(p2pquic PRIVATE -O2 -Wall -Wextra -Werror)
+target_link_options(p2pquic PRIVATE
+        ${RIKKAHUB_PAGE_SIZE_LINK_OPTIONS}
+        "-Wl,--exclude-libs,ALL")
+target_link_libraries(p2pquic
+        "${P2P_OPENSSL_DIR}/lib/libssl.a"
+        "${P2P_OPENSSL_DIR}/lib/libcrypto.a"
+        log)

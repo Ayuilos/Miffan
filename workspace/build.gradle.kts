@@ -5,6 +5,7 @@ plugins {
 
 android {
     namespace = "me.rerere.workspace"
+    ndkVersion = "28.2.13676358"
     testOptions.unitTests.all {
         it.systemProperty("miffan.p7a.testProperties", providers.gradleProperty("p7aTestProperties")
             .getOrElse(rootProject.file(".deps/windows-spike/p7-test.properties").absolutePath))
@@ -18,6 +19,9 @@ android {
 
     defaultConfig {
         consumerProguardFiles("consumer-rules.pro")
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
         externalNativeBuild {
             cmake {
                 cppFlags += ""

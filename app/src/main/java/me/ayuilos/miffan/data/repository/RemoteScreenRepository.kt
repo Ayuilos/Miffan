@@ -709,12 +709,15 @@ class RemoteScreenRepository(
         val handle = workspaces.openLeasedRemote<RemoteDesktopSession>(workspaceId) { ssh ->
             runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) { ensureRevision(host.id, host.connectionRevision) }
             val windows = ssh.platform == me.rerere.workspace.RemotePlatform.WINDOWS
-            // Through a relay: Sunshine's UDP picture cannot follow (protocol v1 has no datagrams), and
-            // VNC/RDP bytes go over a second session on the relay's media channel (RELAY_PLAN §4).
+            // Through a relay: Sunshine's UDP picture uses `ch=media-dgram` (with M1 P2P punch when
+            // available), and VNC/RDP runs over `ch=media`. When SSH already runs over a Phase 3B
+            // host-level P2P QUIC tunnel (`RemoteRoute.P2pQuic`), VNC/RDP run directly over P2P QUIC
+            // without relay media limits while Sunshine still uses `ch=media-dgram` if the relay supports it.
             val relayed = ssh.route is RemoteRoute.Relay
-            val relayDgram = relayed && workspaces.relaySupportsDatagram(ssh)
+            val p2pQuic = ssh.route as? RemoteRoute.P2pQuic
+            val relayDgram = (relayed || p2pQuic != null) && workspaces.relaySupportsDatagram(ssh)
             streamRequested = windows || streamRequested
-            val tryRelayedStream = relayed && relayDgram && streamRequested
+            val tryRelayedStream = (relayed || p2pQuic != null) && relayDgram && streamRequested
             // Every screen without UDP stream through a relay runs on the relay's media channel: open
             // that session while the computer is probed below. Closed again if unused.
             val earlyMedia = if (relayed && !tryRelayedStream) EarlyOpen(callerJob) {
@@ -820,6 +823,13 @@ class RemoteScreenRepository(
                 if (probed?.cua?.ok == true) {
                     val media = runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) { takeRelayMedia() }
                     relayMediaKbps = (media.route as? RemoteRoute.Relay)?.socket?.ready?.pace?.kbps
+                    (media.route as? RemoteRoute.P2pQuic)?.let { activeP2p ->
+                        if (datagramPath == null) {
+                            datagramPath = kotlinx.coroutines.flow.MutableStateFlow<RelayDatagramPath>(
+                                RelayDatagramPath.P2pDirect(activeP2p.tunnel.peerAddress, activeP2p.tunnel.rttMillis),
+                            )
+                        }
+                    }
                     return@openLeasedRemote try {
                         openSnapshot(media, host.name, sink, windows, detected == RemoteScreenPlatform.MACOS, stream.quality.snapshotQuality())
                     } catch (error: Throwable) { media.close(); throw error }
@@ -884,6 +894,12 @@ class RemoteScreenRepository(
             val media = if (relayed) runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) { takeRelayMedia() } else null
             val tunnel = media ?: ssh
             relayMediaKbps = (media?.route as? RemoteRoute.Relay)?.socket?.ready?.pace?.kbps
+            val activeP2pQuic = (media?.route as? RemoteRoute.P2pQuic) ?: p2pQuic
+            if (activeP2pQuic != null && datagramPath == null) {
+                datagramPath = kotlinx.coroutines.flow.MutableStateFlow<RelayDatagramPath>(
+                    RelayDatagramPath.P2pDirect(activeP2pQuic.tunnel.peerAddress, activeP2pQuic.tunnel.rttMillis),
+                )
+            }
             try {
             if (protocol == RemoteDesktopProtocol.RDP) {
                 val password = credentials.getOrCreateRdp(host.id)

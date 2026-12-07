@@ -49,12 +49,21 @@ async function connectHost(
   key: HostKey,
   dgram = true,
   host = "relay.test",
+  p2p = false,
 ): Promise<FakeSock> {
   const res = await engine.start({ kind: "host", hostId: key.hostId, pub: key.pub }, w.requestCtx(host));
   expect(res.status).toBe(200);
   const s = w.socks.at(-1)!;
   const nonce = s.json(0).nonce;
-  await engine.onMessage(s, JSON.stringify({ t: "auth", sig: await key.signChallenge(host, nonce), ...(dgram ? { dgram: true } : {}) }));
+  await engine.onMessage(
+    s,
+    JSON.stringify({
+      t: "auth",
+      sig: await key.signChallenge(host, nonce),
+      ...(dgram ? { dgram: true } : {}),
+      ...(p2p ? { p2p: true } : {}),
+    }),
+  );
   return s;
 }
 
@@ -273,6 +282,98 @@ describe("engine media-dgram", () => {
     expect(appCtrl.closedWith).toBeUndefined();
     await engine.onMessage(appCtrl, '{"t":"third"}');
     expect(appCtrl.closedWith).toEqual([1008, "bad_request"]);
+  });
+});
+
+describe("engine ch=p2p", () => {
+  test("rejects p2p_unsupported when host did not advertise p2p:true", async () => {
+    const w = new World();
+    const engine = new Engine(w.platform(), parseConfig({}));
+    const key = await newHostKey();
+    await connectHost(w, engine, key, false, "relay.test", false);
+    const r = await engine.start({ kind: "connect", hostId: key.hostId, ch: "p2p" }, w.requestCtx());
+    expect(r.status).toBe(403);
+    expect((await r.json()).reason).toBe("p2p_unsupported");
+  });
+
+  test("allowed when media is disabled and budget is media_paused; metered as control", async () => {
+    const w = new World();
+    const { platform, registered } = withDgram(w, 8444);
+    const cfg = parseConfig({
+      policy: {
+        media: { allowed: false },
+        limits: { sessionsPerHost: 4, idleTimeoutS: 10 },
+      },
+    });
+    const engine = new Engine(platform, cfg);
+    const key = await newHostKey();
+    const host = await connectHost(w, engine, key, false, "relay.test", true);
+
+    const cres = await engine.start({ kind: "connect", hostId: key.hostId, ch: "p2p" }, w.requestCtx());
+    expect(cres.status).toBe(200);
+    const app = w.socks.at(-1)!;
+    const open = host.texts.filter((t) => t.t === "open").at(-1);
+    expect(open).toMatchObject({ ch: "p2p", udp: { port: 8444 } });
+    expect(b64uDecode(open.udp.token)?.byteLength).toBe(16);
+
+    const dres = await engine.start({ kind: "data", hostId: key.hostId, sid: open.sid }, w.requestCtx());
+    expect(dres.status).toBe(200);
+    const data = w.socks.at(-1)!;
+    const ready = app.texts.find((t) => t.t === "ready");
+    expect(ready).toMatchObject({
+      t: "ready",
+      ch: "p2p",
+      capabilities: { dgram: "udp", udpPort: 8444, p2p: "udp", stream: true },
+      udp: { port: 8444 },
+    });
+
+    // Registered UDP tokens refuse media forwarding (0xFD/0xFC reflexive probe only).
+    const reg = registered.get(open.sid)!;
+    expect(reg).toBeDefined();
+    expect(reg.onForward("c", 1200)).toBe(false);
+    expect(reg.onForward("h", 1200)).toBe(false);
+
+    // Allows up to 16 text frames, rejects binary frames immediately with 1008 bad_request.
+    for (let i = 0; i < 4; i++) {
+      await engine.onMessage(app, JSON.stringify({ t: "p2p", i }));
+      expect(app.closedWith).toBeUndefined();
+    }
+    expect(data.sent.length).toBe(4);
+    await engine.onMessage(app, new Uint8Array([1, 2, 3]));
+    expect(app.closedWith).toEqual([1008, "bad_request"]);
+    expect(data.closedWith).toEqual([1000, "peer_closed"]);
+    expect(registered.has(open.sid)).toBe(false);
+  });
+
+  test("works on non-UDP (Workers-style) relay with capabilities.p2p='signal' and no udp spec", async () => {
+    const w = new World();
+    const engine = new Engine(w.platform(), parseConfig({ policy: { media: { allowed: false } } }));
+    const key = await newHostKey();
+    const host = await connectHost(w, engine, key, false, "relay.test", true);
+
+    const hello = host.texts.find((t) => t.t === "hello");
+    expect(hello.capabilities).toEqual({ dgram: "none", p2p: "signal" });
+
+    const cres = await engine.start({ kind: "connect", hostId: key.hostId, ch: "p2p" }, w.requestCtx());
+    expect(cres.status).toBe(200);
+    const app = w.socks.at(-1)!;
+    const open = host.texts.filter((t) => t.t === "open").at(-1);
+    expect(open.ch).toBe("p2p");
+    expect(open.udp).toBeUndefined();
+
+    const dres = await engine.start({ kind: "data", hostId: key.hostId, sid: open.sid }, w.requestCtx());
+    expect(dres.status).toBe(200);
+    const data = w.socks.at(-1)!;
+    const ready = app.texts.find((t) => t.t === "ready");
+    expect(ready.ch).toBe("p2p");
+    expect(ready.udp).toBeUndefined();
+    expect(ready.capabilities).toEqual({ dgram: "none", p2p: "signal" });
+
+    await engine.onMessage(app, JSON.stringify({ t: "p2p", cands: [] }));
+    expect(data.sent.length).toBe(1);
+    await engine.onMessage(data, new Uint8Array([9, 8, 7]));
+    expect(data.closedWith).toEqual([1008, "bad_request"]);
+    expect(app.closedWith).toEqual([1000, "peer_closed"]);
   });
 });
 

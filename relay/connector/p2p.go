@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -110,9 +111,10 @@ type p2pCandidate struct {
 }
 
 type p2pSignalMsg struct {
-	T     string         `json:"t"`
-	Cands []p2pCandidate `json:"cands"`
-	Mac   string         `json:"mac"`
+	T       string         `json:"t"`
+	Cands   []p2pCandidate `json:"cands"`
+	SSHPort int            `json:"sshPort,omitempty"`
+	Mac     string         `json:"mac"`
 }
 
 func canonicalCandidates(cands []p2pCandidate) string {
@@ -130,16 +132,24 @@ func canonicalCandidates(cands []p2pCandidate) string {
 }
 
 func (k *p2pKeys) signCandidates(role string, cands []p2pCandidate) string {
+	return k.signCandidatesWithSSH(role, cands, 0)
+}
+
+func (k *p2pKeys) signCandidatesWithSSH(role string, cands []p2pCandidate, sshPort int) string {
 	mac := hmac.New(sha256.New, k.punchMacKey[:])
 	mac.Write([]byte(p2pCandsMacPrefix))
 	mac.Write([]byte(role))
 	mac.Write([]byte("\n"))
 	mac.Write([]byte(canonicalCandidates(cands)))
+	if sshPort > 0 && sshPort <= 65535 {
+		mac.Write([]byte("\nssh:"))
+		mac.Write([]byte(strconv.Itoa(sshPort)))
+	}
 	return b64u.EncodeToString(mac.Sum(nil))
 }
 
 func (k *p2pKeys) verifyCandidates(role string, msg p2pSignalMsg) bool {
-	if msg.T != "p2p" || msg.Mac == "" {
+	if msg.T != "p2p" || msg.Mac == "" || msg.SSHPort < 0 || msg.SSHPort > 65535 {
 		return false
 	}
 	got, err := b64u.DecodeString(msg.Mac)
@@ -151,6 +161,10 @@ func (k *p2pKeys) verifyCandidates(role string, msg p2pSignalMsg) bool {
 	mac.Write([]byte(role))
 	mac.Write([]byte("\n"))
 	mac.Write([]byte(canonicalCandidates(msg.Cands)))
+	if msg.SSHPort > 0 {
+		mac.Write([]byte("\nssh:"))
+		mac.Write([]byte(strconv.Itoa(msg.SSHPort)))
+	}
 	return hmac.Equal(got, mac.Sum(nil))
 }
 
@@ -331,6 +345,7 @@ type p2pPendingPing struct {
 type p2pManager struct {
 	keys          *p2pKeys
 	conn          *net.UDPConn
+	writeFn       func([]byte, netip.AddrPort) error
 	relayAddr     netip.AddrPort
 	allowLoopback bool
 	log           *logger
@@ -451,6 +466,16 @@ func (m *p2pManager) tryHandleSignal(raw []byte) bool {
 	return true
 }
 
+func (m *p2pManager) writePacket(pkt []byte, target netip.AddrPort) {
+	if m.writeFn != nil {
+		_ = m.writeFn(pkt, target)
+		return
+	}
+	if m.conn != nil {
+		_, _ = m.conn.WriteToUDPAddrPort(pkt, target)
+	}
+}
+
 func (m *p2pManager) sendPing(target netip.AddrPort) {
 	var nonce [8]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -475,7 +500,7 @@ func (m *p2pManager) sendPing(target netip.AddrPort) {
 	m.mu.Unlock()
 
 	pkt := encodePunchPacket(m.keys, p2pPunchPing, p2pDirHost, nonce)
-	_, _ = m.conn.WriteToUDPAddrPort(pkt[:], target)
+	m.writePacket(pkt[:], target)
 }
 
 func (m *p2pManager) handlePunchPacket(pkt []byte, src netip.AddrPort) bool {
@@ -511,7 +536,7 @@ func (m *p2pManager) handlePunchPacket(pkt []byte, src netip.AddrPort) bool {
 		}
 		if allowReply {
 			pong := encodePunchPacket(m.keys, p2pPunchPong, p2pDirHost, nonce)
-			_, _ = m.conn.WriteToUDPAddrPort(pong[:], src)
+			m.writePacket(pong[:], src)
 		}
 		if shouldPingBack {
 			m.sendPing(src)

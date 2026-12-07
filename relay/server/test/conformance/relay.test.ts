@@ -38,7 +38,9 @@ describe("info", () => {
     expect(j.impl).toBe(IMPL);
     expect(typeof j.version).toBe("string");
     expect(j.access).toBe("open");
-    expect(j.capabilities).toEqual(IMPL === "bun" ? { dgram: "none", stream: true } : { dgram: "none" });
+    expect(j.capabilities).toEqual(
+      IMPL === "bun" ? { dgram: "none", p2p: "signal", stream: true } : { dgram: "none", p2p: "signal" },
+    );
     expect(j.edges).toEqual(["104.17.5.5", "104.19.8.8"]);
     expect(j.policy.access).toEqual({ mode: "open", registrationsPerIpPerDay: 60 });
     expect(j.policy.control).toEqual({ kbps: 100, burstKb: 32 });
@@ -77,7 +79,9 @@ describe("host authentication", () => {
     const key = await newHostKey();
     const host = await HostControl.connect(A, key);
     expect(host.hello.hostId).toBe(key.hostId);
-    expect(host.hello.capabilities).toEqual(IMPL === "bun" ? { dgram: "none", stream: true } : { dgram: "none" });
+    expect(host.hello.capabilities).toEqual(
+      IMPL === "bun" ? { dgram: "none", p2p: "signal", stream: true } : { dgram: "none", p2p: "signal" },
+    );
     expect(host.hello.policy.control).toEqual({ kbps: 100, burstKb: 32 });
     expect(host.hello.usage.day).toBe(today());
     expect(host.hello.usage.dayMb).toBe(0);
@@ -615,9 +619,9 @@ describe("HTTP stream transport", () => {
     const ch = await host.nextJson<{ t: string; nonce: string }>();
     expect(ch.t).toBe("challenge");
     host.send(JSON.stringify({ t: "auth", sig: await key.signChallenge(new URL(A).host.toLowerCase(), ch.nonce) }));
-    const hello = await host.nextJson<{ t: string; capabilities: { dgram: string; stream?: boolean } }>();
+    const hello = await host.nextJson<{ t: string; capabilities: { dgram: string; p2p?: string; stream?: boolean } }>();
     expect(hello.t).toBe("hello");
-    expect(hello.capabilities).toEqual({ dgram: "none", stream: true });
+    expect(hello.capabilities).toEqual({ dgram: "none", p2p: "signal", stream: true });
 
     const app = await StreamConn.open(`${A}/v1/connect/${key.hostId}?ch=control`);
     const open = await host.nextJson<{ t: string; sid: string }>();

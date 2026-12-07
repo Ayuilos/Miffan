@@ -43,7 +43,7 @@ relay 的基础地址记作 `BASE`（例如 `https://relay.miffan.ayuilos.me`）
 | `GET /v1/info` | 无 | 中转的能力、公开策略、入口候选 |
 | `GET` (WS) 或 `POST` (Stream) `/v1/host` | 访问码（若需要）+ 主机签名 | connector 控制连接 |
 | `GET` (WS) 或 `POST` (Stream) `/v1/host/{hostId}/session/{sid}` | `sid`（只有 connector 通过控制连接知道） | connector 的会话数据连接 |
-| `GET` (WS) 或 `POST` (Stream) `/v1/connect/{hostId}?ch={control\|media\|media-dgram}` | 访问码（若需要） | App 的会话连接 |
+| `GET` (WS) 或 `POST` (Stream) `/v1/connect/{hostId}?ch={control\|media\|media-dgram\|p2p}` | 访问码（若需要） | App 的会话连接 |
 | `GET /v1/admin/stats` | `Authorization: Bearer <ADMIN_TOKEN>` | 部署者查看全局用量 |
 
 访问码：`/v1/info` 的 `access` 为 `"token"` 时，connector 和 App 的 WebSocket 请求都必须带 `Authorization: Bearer <访问码>`，否则返回 401 `unauthorized`。`access` 为 `"open"` 时忽略该头。
@@ -64,7 +64,7 @@ relay 的基础地址记作 `BASE`（例如 `https://relay.miffan.ayuilos.me`）
 
 - `impl`：`"worker"`（Cloudflare）或 `"bun"`（VPS）。
 - `capabilities.dgram`：`"none"`（未开启数据报转发）或 `"udp"`（提供 §5.5 原生 UDP 数据报转发）。当为 `"udp"` 时，还包含 `"udpPort"`（`uint16`，服务端监听的 UDP 端口）以及可选 `"udpHost"`（字符串，未提供时取中转 URL 主机名）。
-- `capabilities.p2p`：可选字符串；当服务端提供原生 UDP 数据报转发（`dgram == "udp"`）且支持 §5.6 P2P 信令与一方 UDP 反射地址探测时，为 `"udp"`。旧版中转不含此字段；未宣告 `capabilities.p2p` 时，两端不得发送 `ok` 之后的文本帧。
+- `capabilities.p2p`：可选字符串；当服务端提供原生 UDP 数据报转发（`dgram == "udp"`）且支持 §5.6 / §5.7 P2P 信令与一方 UDP 反射地址探测时，为 `"udp"`；当服务端无 UDP 转发（例如 Cloudflare Workers 或未开启 UDP 的 Bun）但支持 `ch=p2p` 候选与动态直连信令时，为 `"signal"`。旧版中转不含此字段；未宣告 `capabilities.p2p` 时，两端不得发送 `ok` 之后的文本帧。
 - `capabilities.stream`：可选布尔值；为 `true` 时表示服务端支持 §3.3 的 HTTP 双向流传输（主要用于 HTTP/3 over QUIC / UDP，无需 WebSocket `Upgrade`）。
 - `edges`：入口 IP 候选（IPv4 或 IPv6 文本），可为空。客户端按 §8 使用。
 
@@ -189,7 +189,7 @@ App                         relay                         connector
 
 `ready` 之后，relay **原样转发**两侧的文本帧和二进制帧，唯一例外是文本 `ping`：由 relay 直接回复 `pong`，不转发。
 
-文本帧在 `ch=control` / `ch=media` 上只用于端到端握手（§5.2）：除 `ping` 外，每一侧在整个会话中最多发送 2 条文本帧（App 只需要 `auth`；connector 需要 `challenge` 和 `ok`/`denied`）。在 `ch=media-dgram` 上，当服务端宣告 `capabilities.p2p` 时，允许每侧最多发送 16 条文本帧以携带 §5.6 的端到端签名 P2P 候选信令（未宣告 `capabilities.p2p` 的旧版中转仍保持 2 条上限，客户端不得越界）。超出时 relay 以 1008 `bad_request` 关闭这一侧，并以 1000 `peer_closed` 关闭另一侧。转发的文本帧计入字节数，但不算活动（§5.3 空闲、§6.3 活跃分钟）。
+文本帧在 `ch=control` / `ch=media` 上只用于端到端握手（§5.2）：除 `ping` 外，每一侧在整个会话中最多发送 2 条文本帧（App 只需要 `auth`；connector 需要 `challenge` 和 `ok`/`denied`）。在 `ch=media-dgram` 与 `ch=p2p` 上，当服务端宣告 `capabilities.p2p` 时，允许每侧最多发送 16 条文本帧以携带 §5.6 / §5.7 的端到端签名 P2P 候选信令（未宣告 `capabilities.p2p` 的旧版中转仍保持 2 条上限，客户端不得越界）。`ch=p2p` 仅用于信令交换，不得发送二进制帧（否则以 `1008 bad_request` 关闭）。超出时 relay 以 1008 `bad_request` 关闭这一侧，并以 1000 `peer_closed` 关闭另一侧。转发的文本帧计入字节数，但不算活动（§5.3 空闲、§6.3 活跃分钟）。
 
 ### 5.2 端到端握手
 
@@ -337,6 +337,18 @@ App                         relay                         connector
   - 两端接收端同时接受直连令牌与中转令牌，切换无丢帧。
   - 直连期间每秒向对端发送 1 次 `PUNCH_PING` 维持 NAT 映射；连续 2.5 秒未收到任何直连媒体或有效打洞响应时立即切回备用中转路径，并自动尝试重新打洞。
   - 直连活跃期间每 15 秒向中转发送 17 字节 `0xFB`（连同 `0xFF` NAT 保活），确保中转空闲超时不会误关会话，同时不消耗中转流量与活跃分钟配额。
+
+### 5.7 主机级 P2P QUIC 隧道与动态直连发现（`ch=p2p`）
+
+`ch=p2p` 是面向主机级多路复用 P2P QUIC 隧道与动态直连发现的短生命周期信令通道，可在 Bun（`capabilities.p2p == "udp"`）与 Cloudflare Workers（`capabilities.p2p == "signal"`）上同时工作：
+
+- **准入与计量**：`ch=p2p` 按 `control` 通道计量，不受 `policy.media.allowed == false` 或 `budget == "media_paused"` 影响；若在线 connector 未在主机 `auth` 中宣告 `"p2p": true`，relay 以 `403 p2p_unsupported` 拒绝。当 `capabilities.p2p == "udp"` 时，`open` 与 `ready` 同样附带临时 `udp` 令牌以便执行 `0xFD`/`0xFC` 反射地址探测；在 `"signal"` 中转上省略 `udp`，两端直接交换局域网 / Tailscale / IPv6 `host` 候选与签名 `sshPort`。
+- **端到端 mTLS 证书钉扎**：
+  - connector 生成临时自签 ECDSA P-256 QUIC 服务端证书（SHA-256 指纹 `hostCert`），在 `challenge` 中附带 `"hostPub"`、`"ephPub"`、`"hostCert"`（b64u 32B）与 `"hostSig"`，签名内容为 `UTF8("miffan-relay/v1 p2p-host\n" + hostId + "\n" + sid + "\n" + ch + "\n" + nonce + "\n" + b64u(hostEphPub) + "\n" + b64u(hostCert))`。
+  - App 生成临时自签 ECDSA P-256 QUIC 客户端证书（SHA-256 指纹 `clientCert`），在 `auth` 中附带 `"ephPub"`、`"clientCert"`（b64u 32B）与 `"p2pSig"`，签名内容为 `UTF8("miffan-relay/v1 p2p-client\n" + hostId + "\n" + sid + "\n" + ch + "\n" + nonce + "\n" + b64u(hostEphPub) + "\n" + b64u(clientEphPub) + "\n" + b64u(hostCert) + "\n" + b64u(clientCert))`。
+  - 双方按 §5.6 相同 HKDF-SHA256 派生 `punchMacKey` 与 `sessionTag`。
+- **签名候选与动态 SSH 端口宣告**：connector 在 `{"t":"p2p","cands":[...],"sshPort":22,"mac":"..."}` 中附带本机 SSH 端口（若 `sshPort > 0`，MAC 原文在 `canonicalCands` 后追加 `"\nssh:" + sshPort`）。App 验签后可将合法 `"host"` 候选的 `(ip, sshPort)` 缓存为该网络下的动态直连 SSH 地址（即使 Workers 无 UDP 也可实现局域网/Tailscale/IPv6 自动直连）。
+- **RFC 9443 复用与零中转占用**：双方在同一未连接双栈 UDP 套接字上使用 §5.6 的 53 字节 `0x10 'M' 'F' 'P'` 打洞报文（首字节 `0x10`，满足 `(byte[0] & 0x40) == 0`）与 QUIC（ALPN `"miffan-p2p-v1"`，TLS 1.3 mTLS 双向校验 `hostCert` / `clientCert` 指纹）共存。QUIC 连接建立后（或 15 秒超时），双方立即关闭 `ch=p2p` 中转会话，释放 `sessionsPerHost` 名额；每条 QUIC 双向流直接桥接至 connector 配置的本机 `target`（`127.0.0.1:22`），供 SSH / SFTP / 大文件导出 / VNC / RDP 多路复用。
 
 ## 6. 策略、限速与计量
 

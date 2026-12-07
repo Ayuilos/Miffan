@@ -107,7 +107,9 @@ private fun WorkspaceTransferCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (transfer.isActive) {
-                    if (transfer.relayMedia) {
+                    if (transfer.p2pDirect) {
+                        TransferBadge(stringResource(R.string.workspace_screen_p2p_direct_badge))
+                    } else if (transfer.relayMedia) {
                         TransferBadge(stringResource(R.string.workspace_transfer_badge_relay_media))
                     }
                     when (transfer.channel) {

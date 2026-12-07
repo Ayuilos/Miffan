@@ -193,4 +193,29 @@ class RemoteWorkspaceConnectionPoolTest {
         pool.retireIdle { false }
         assertTrue(busyLease.session.open)
     }
+
+    @Test(timeout = 10_000) fun retireWhenIdleClosesLeasedSessionAsSoonAsLastLeaseEnds() = runBlocking {
+        val pool = RemoteWorkspaceConnectionPool<FakeConnection>(
+            connected = { it.open },
+            idleMillis = 60_000,
+            heartbeatMillis = 60_000,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+        )
+        val id = RemoteConnectionIdentity("ws-1", "host", "revision-1", "/a")
+        val lease1 = pool.acquire(id) { FakeConnection() }
+        val lease2 = pool.acquire(id) { error("Must reuse") }
+        pool.retireWhenIdle { true }
+        // Still leased by two callers: must remain open.
+        assertTrue(lease1.session.open)
+        lease1.close()
+        assertTrue(lease2.session.open)
+        // Last lease ends: must close immediately so next acquire opens upgraded route.
+        lease2.close()
+        assertFalse(lease1.session.open)
+        assertEquals(RemoteConnectionStatus.DISCONNECTED, pool.states.value["ws-1"])
+        val upgraded = pool.acquire(id) { FakeConnection() }
+        assertTrue(upgraded.session.open)
+        assertTrue(upgraded.session !== lease1.session)
+        upgraded.close()
+    }
 }

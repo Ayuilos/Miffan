@@ -342,6 +342,14 @@ sealed interface RemoteRoute {
         val hostId: String,
         val socket: me.rerere.workspace.relay.RelaySocket,
     ) : RemoteRoute
+
+    /** Over a NAT-punched, mTLS-pinned host-level P2P QUIC tunnel negotiated via `ch=p2p`. */
+    data class P2pQuic(
+        val endpoint: me.rerere.workspace.relay.RelayEndpoint,
+        val hostId: String,
+        val ready: me.rerere.workspace.relay.RelayReady,
+        val tunnel: me.rerere.workspace.relay.RelayP2pQuicTunnel,
+    ) : RemoteRoute
 }
 
 class RemoteWorkspaceSession internal constructor(

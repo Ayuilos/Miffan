@@ -375,6 +375,7 @@ class RelayClient(
         signer: RelayDeviceSigner,
         networkKey: String,
         timeoutMillis: Long = 20_000,
+        clientCertSha256: ByteArray? = null,
     ): RelaySocket {
         val st = streamTransport
         st?.startWarmup()
@@ -383,23 +384,23 @@ class RelayClient(
         // Prefer HTTP/3 / stream first when supported and already initialized (sequentially, never racing two connects).
         if (st != null && cachedInfo?.capabilities?.stream == true && st.isAvailable()) {
             try {
-                return openViaStream(st, endpoint, hostId, channel, signer, timeoutMillis)
+                return openViaStream(st, endpoint, hostId, channel, signer, timeoutMillis, clientCertSha256)
             } catch (error: RelayException) {
                 val streamUnsupported = error.httpStatus == 405 || error.httpStatus == 501
                 if (error.reason != RelayException.UNREACHABLE && !streamUnsupported) throw error
-                return openViaOkHttp(endpoint, hostId, channel, signer, networkKey, timeoutMillis)
+                return openViaOkHttp(endpoint, hostId, channel, signer, networkKey, timeoutMillis, clientCertSha256)
             }
         }
 
         try {
-            return openViaOkHttp(endpoint, hostId, channel, signer, networkKey, timeoutMillis)
+            return openViaOkHttp(endpoint, hostId, channel, signer, networkKey, timeoutMillis, clientCertSha256)
         } catch (error: RelayException) {
             if (error.reason != RelayException.UNREACHABLE || st == null) throw error
             if (!st.isAvailable() && !st.ensureReady()) throw error
             val freshInfo = cachedInfo?.takeIf { it.capabilities.stream }
                 ?: runCatching { fetchInfo(endpoint.baseUrl.trimEnd('/')) }.getOrNull()
             if (freshInfo?.capabilities?.stream != true) throw error
-            return openViaStream(st, endpoint, hostId, channel, signer, timeoutMillis)
+            return openViaStream(st, endpoint, hostId, channel, signer, timeoutMillis, clientCertSha256)
         }
     }
 
@@ -461,6 +462,7 @@ class RelayClient(
         channel: RelayChannel,
         signer: RelayDeviceSigner,
         timeoutMillis: Long,
+        clientCertSha256: ByteArray? = null,
     ): RelaySocket = RelaySocket.openStream(
         transport = transport,
         baseUrl = endpoint.baseUrl,
@@ -470,6 +472,7 @@ class RelayClient(
         signer = signer,
         timeoutMillis = timeoutMillis,
         connectTimeoutMillis = pinnedConnectTimeoutMillis.toInt(),
+        clientCertSha256 = clientCertSha256,
     ).also { socket ->
         live += socket
         socket.addCloseListener { live -= it }
@@ -482,13 +485,22 @@ class RelayClient(
         signer: RelayDeviceSigner,
         networkKey: String,
         timeoutMillis: Long,
+        clientCertSha256: ByteArray? = null,
     ): RelaySocket {
         val entries = entryAttempts(edges(endpoint, networkKey))
         var last: RelayException? = null
         for (ip in entries) {
             try {
-                return RelaySocket.open(clientFor(endpoint, ip), endpoint.baseUrl, endpoint.accessToken, hostId, channel,
-                    signer, timeoutMillis).also { socket ->
+                return RelaySocket.open(
+                    clientFor(endpoint, ip),
+                    endpoint.baseUrl,
+                    endpoint.accessToken,
+                    hostId,
+                    channel,
+                    signer,
+                    timeoutMillis,
+                    clientCertSha256 = clientCertSha256,
+                ).also { socket ->
                     live += socket
                     socket.addCloseListener { live -= it }
                 }
@@ -500,6 +512,25 @@ class RelayClient(
         }
         throw last ?: RelayException(RelayException.UNREACHABLE)
     }
+
+    /**
+     * Negotiates a host-level multiplexed P2P QUIC tunnel and dynamic direct SSH addresses over
+     * the short-lived `ch=p2p` signaling channel (PROTOCOL §5.7). Always closes the `ch=p2p`
+     * relay session before returning so zero `sessionsPerHost` slots are held.
+     */
+    fun openP2pTunnel(
+        endpoint: RelayEndpoint,
+        hostId: String,
+        signer: RelayDeviceSigner,
+        networkKey: String,
+        timeoutMillis: Long = 15_000L,
+    ): P2pNegotiationResult = openP2pTunnelInternal(
+        endpoint = endpoint,
+        hostId = hostId,
+        signer = signer,
+        networkKey = networkKey,
+        timeoutMillis = timeoutMillis,
+    )
 
     /** A JSch socket factory whose sockets are relay sessions; the host and port JSch passes are ignored. */
     fun jschSocketFactory(

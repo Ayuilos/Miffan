@@ -361,15 +361,17 @@ export class Engine {
       now,
       dgramEnabled: this.p.dgram?.mode === "udp",
       hostDgram: host ? (host.att() as HostAtt).dgram === true : false,
+      hostP2p: host ? (host.att() as HostAtt).p2p === true : false,
     });
     if (rej || !host) {
       this.log("session_refused", { reason: rej?.reason });
       return reject(rej!.reason, rej!.retryAfter, rej!.status);
     }
     const sid = randomSid();
+    const needsUdpTokens = route.ch === "media-dgram" || (route.ch === "p2p" && this.p.dgram?.mode === "udp");
     let ct: string | undefined;
     let ht: string | undefined;
-    if (route.ch === "media-dgram") {
+    if (needsUdpTokens) {
       ct = b64uEncode(randomBytes(16));
       ht = b64uEncode(randomBytes(16));
     }
@@ -393,7 +395,7 @@ export class Engine {
         ch: route.ch,
         pace: paceFor(this.cfg, route.ch),
       };
-      if (route.ch === "media-dgram" && this.p.dgram && ht) {
+      if (needsUdpTokens && this.p.dgram && ht) {
         openMsg.udp = {
           port: this.p.dgram.port,
           ...(this.p.dgram.host ? { host: this.p.dgram.host } : {}),
@@ -434,6 +436,18 @@ export class Engine {
         ...(this.p.dgram.host ? { host: this.p.dgram.host } : {}),
         token: ca.ct!,
       };
+    } else if (ca.ch === "p2p" && ca.ct && ca.ht && this.p.dgram?.mode === "udp") {
+      const ct = b64uDecode(ca.ct);
+      const ht = b64uDecode(ca.ht);
+      if (ct && ht) {
+        // `ch=p2p` uses the relay UDP port strictly for 0xFD/0xFC reflexive observation (no relay media forwarding).
+        this.p.dgram.register(route.sid, ct, ht, () => false);
+        udpReady = {
+          port: this.p.dgram.port,
+          ...(this.p.dgram.host ? { host: this.p.dgram.host } : {}),
+          token: ca.ct,
+        };
+      }
     }
     const now = this.p.now();
     const att: SessAtt = {
@@ -633,6 +647,7 @@ export class Engine {
       return;
     }
     if (this.oversize(msg)) {
+      this.p.dgram?.unregister(a.sid);
       this.shut(s, CLOSE_CODE.frame_too_large, "frame_too_large");
       this.peerClosed(a);
       return;
@@ -644,13 +659,21 @@ export class Engine {
     }
     const text = typeof msg === "string";
     let next = a;
+    if (!text && a.ch === "p2p") {
+      // PROTOCOL §5.7: `ch=p2p` carries handshake and signed P2P signaling text only.
+      this.p.dgram?.unregister(a.sid);
+      this.shut(s, CLOSE_CODE.early_frame, "bad_request");
+      this.peerClosed(a);
+      return;
+    }
     if (text) {
-      // PROTOCOL §5.3 & §5.6: `control`/`media` carry text only for the handshake (2 frames/side);
-      // `media-dgram` also carries bounded signed P2P candidate signaling frames (up to 16/side).
+      // PROTOCOL §5.3 & §5.6 & §5.7: `control`/`media` carry text only for the handshake (2 frames/side);
+      // `media-dgram` and `p2p` also carry bounded signed P2P candidate signaling frames (up to 16/side).
       const tx = (a.tx ?? 0) + 1;
-      const maxTexts = a.ch === "media-dgram" ? LIMITS.sessionTextsP2p : LIMITS.sessionTexts;
+      const maxTexts = a.ch === "media-dgram" || a.ch === "p2p" ? LIMITS.sessionTextsP2p : LIMITS.sessionTexts;
       if (tx > maxTexts) {
         this.log("unexpected_text", { side: a.role });
+        this.p.dgram?.unregister(a.sid);
         this.shut(s, CLOSE_CODE.unexpected_text, "bad_request");
         this.peerClosed(a);
         return;

@@ -6,6 +6,7 @@ export type Reason =
   | "media_disabled"
   | "dgram_disabled"
   | "dgram_unsupported"
+  | "p2p_unsupported"
   | "denied"
   | "host_offline"
   | "host_timeout"
@@ -26,6 +27,7 @@ export const HTTP_STATUS: Partial<Record<Reason, number>> = {
   media_disabled: 403,
   dgram_disabled: 403,
   dgram_unsupported: 403,
+  p2p_unsupported: 403,
   host_offline: 404,
   quota_exhausted: 429,
   too_many_sessions: 429,
@@ -52,16 +54,16 @@ export const CLOSE_CODE = {
   unexpected_text: 1008,
 } as const;
 
-export type Channel = "control" | "media" | "media-dgram";
+export type Channel = "control" | "media" | "media-dgram" | "p2p";
 
-export const CHANNELS: readonly Channel[] = ["control", "media", "media-dgram"];
+export const CHANNELS: readonly Channel[] = ["control", "media", "media-dgram", "p2p"];
 
 export function isChannel(v: unknown): v is Channel {
-  return v === "control" || v === "media" || v === "media-dgram";
+  return v === "control" || v === "media" || v === "media-dgram" || v === "p2p";
 }
 
 export function meterChannel(ch: Channel): "control" | "media" {
-  return ch === "control" ? "control" : "media";
+  return ch === "control" || ch === "p2p" ? "control" : "media";
 }
 
 /** Protocol constants (PROTOCOL §4, §5.3). */

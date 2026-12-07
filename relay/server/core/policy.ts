@@ -26,6 +26,8 @@ export interface SessionRequest {
   dgramEnabled?: boolean;
   /** True when the online connector declared `dgram: true` in `auth`. */
   hostDgram?: boolean;
+  /** True when the online connector declared `p2p: true` in `auth`. */
+  hostP2p?: boolean;
 }
 
 function reject(reason: Reason, retryAfter?: number): Rejection {
@@ -40,6 +42,7 @@ export function checkNewSession(r: SessionRequest): Rejection | null {
     if (!r.dgramEnabled) return reject("dgram_disabled");
     if (!r.hostDgram) return reject("dgram_unsupported");
   }
+  if (r.ch === "p2p" && !r.hostP2p) return reject("p2p_unsupported");
   if (r.budget === "closed") return reject("relay_busy", secondsUntil(nextUtcMidnight(r.now), r.now));
   if (mch === "media" && r.budget === "media_paused") return reject("relay_busy", secondsUntil(nextUtcMidnight(r.now), r.now));
   const q = quotaStatus(r.policy, r.counted, mch, r.now);

@@ -21,6 +21,7 @@ internal data class RelayP2pCandidate(
 internal data class RelayP2pSignal(
     val t: String = "p2p",
     val cands: List<RelayP2pCandidate> = emptyList(),
+    val sshPort: Int? = null,
     val mac: String = "",
 )
 
@@ -86,6 +87,35 @@ internal object RelayP2pCrypto {
         return if (verifier.verifySignature(hostSig)) hostEphPub else null
     }
 
+    /**
+     * Verifies `ch=p2p` host challenge binding both `hostEphPub` and `hostCert` (SHA-256) (PROTOCOL §5.7).
+     * Returns `(hostEphPub, hostCertSha256)` on success, or null on any validation failure.
+     */
+    fun verifyHostChallengeWithCert(
+        expectedHostId: String,
+        sid: String,
+        channel: String,
+        nonce: String,
+        hostPubB64: String,
+        hostEphPubB64: String,
+        hostCertB64: String,
+        hostSigB64: String,
+    ): Pair<ByteArray, ByteArray>? {
+        val hostPub = decodeB64u(hostPubB64) ?: return null
+        val hostEphPub = decodeB64u(hostEphPubB64) ?: return null
+        val hostCert = decodeB64u(hostCertB64) ?: return null
+        val hostSig = decodeB64u(hostSigB64) ?: return null
+        if (hostPub.size != 32 || hostEphPub.size != 32 || hostCert.size != 32 || hostSig.size != 64) return null
+        if (RelayIds.hostId(hostPub) != expectedHostId) return null
+
+        val transcript = "$P2P_HOST_SIG_PREFIX$expectedHostId\n$sid\n$channel\n$nonce\n$hostEphPubB64\n$hostCertB64"
+            .toByteArray(Charsets.UTF_8)
+        val verifier = Ed25519Signer()
+        verifier.init(false, Ed25519PublicKeyParameters(hostPub, 0))
+        verifier.update(transcript, 0, transcript.size)
+        return if (verifier.verifySignature(hostSig)) hostEphPub to hostCert else null
+    }
+
     fun clientTranscript(
         hostId: String,
         sid: String,
@@ -94,6 +124,18 @@ internal object RelayP2pCrypto {
         hostEphPubB64: String,
         clientEphPubB64: String,
     ): ByteArray = "$P2P_CLIENT_SIG_PREFIX$hostId\n$sid\n$channel\n$nonce\n$hostEphPubB64\n$clientEphPubB64"
+        .toByteArray(Charsets.UTF_8)
+
+    fun clientTranscriptWithCerts(
+        hostId: String,
+        sid: String,
+        channel: String,
+        nonce: String,
+        hostEphPubB64: String,
+        clientEphPubB64: String,
+        hostCertB64: String,
+        clientCertB64: String,
+    ): ByteArray = "$P2P_CLIENT_SIG_PREFIX$hostId\n$sid\n$channel\n$nonce\n$hostEphPubB64\n$clientEphPubB64\n$hostCertB64\n$clientCertB64"
         .toByteArray(Charsets.UTF_8)
 
     fun deriveKeys(
@@ -140,17 +182,26 @@ internal object RelayP2pCrypto {
         return RelayP2pKeys(c2hToken, h2cToken, punchMacKey, sessionTag)
     }
 
-    fun signCandidates(keys: RelayP2pKeys, role: String, cands: List<RelayP2pCandidate>): String {
+    fun signCandidates(keys: RelayP2pKeys, role: String, cands: List<RelayP2pCandidate>, sshPort: Int? = null): String {
         val canonical = cands.joinToString("\n") { "${it.kind}|${it.ip}|${it.port}" }
-        val payload = "$P2P_CANDS_MAC_PREFIX$role\n$canonical".toByteArray(Charsets.UTF_8)
+        val suffix = if (sshPort != null && sshPort in 1..65535) "\nssh:$sshPort" else ""
+        val payload = "$P2P_CANDS_MAC_PREFIX$role\n$canonical$suffix".toByteArray(Charsets.UTF_8)
         return RelayIds.b64u(hmacSha256(keys.punchMacKey, payload))
     }
 
-    fun verifyCandidates(keys: RelayP2pKeys, role: String, cands: List<RelayP2pCandidate>, macB64: String): Boolean {
+    fun verifyCandidates(
+        keys: RelayP2pKeys,
+        role: String,
+        cands: List<RelayP2pCandidate>,
+        macB64: String,
+        sshPort: Int? = null,
+    ): Boolean {
+        if (sshPort != null && (sshPort < 0 || sshPort > 65535)) return false
         val got = decodeB64u(macB64) ?: return false
         if (got.size != 32) return false
         val canonical = cands.joinToString("\n") { "${it.kind}|${it.ip}|${it.port}" }
-        val payload = "$P2P_CANDS_MAC_PREFIX$role\n$canonical".toByteArray(Charsets.UTF_8)
+        val suffix = if (sshPort != null && sshPort > 0) "\nssh:$sshPort" else ""
+        val payload = "$P2P_CANDS_MAC_PREFIX$role\n$canonical$suffix".toByteArray(Charsets.UTF_8)
         val expected = hmacSha256(keys.punchMacKey, payload)
         return MessageDigest.isEqual(got, expected)
     }

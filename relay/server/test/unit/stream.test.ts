@@ -165,8 +165,8 @@ describe("Bun relay HTTP stream e2e", () => {
     try {
       const infoRes = await fetch(srv.base + "/v1/info");
       expect(infoRes.status).toBe(200);
-      const info = (await infoRes.json()) as { capabilities: { dgram: string; stream?: boolean } };
-      expect(info.capabilities).toEqual({ dgram: "none", stream: true });
+      const info = (await infoRes.json()) as { capabilities: { dgram: string; p2p?: string; stream?: boolean } };
+      expect(info.capabilities).toEqual({ dgram: "none", p2p: "signal", stream: true });
 
       const hostKey = await newHostKey();
       const deviceKey = await newDeviceKey();
@@ -177,9 +177,9 @@ describe("Bun relay HTTP stream e2e", () => {
       const ch = await host.nextJson<{ t: string; nonce: string }>();
       expect(ch.t).toBe("challenge");
       host.send(JSON.stringify({ t: "auth", sig: await hostKey.signChallenge(`127.0.0.1:${new URL(srv.base).port}`, ch.nonce) }));
-      const hello = await host.nextJson<{ t: string; capabilities: { dgram: string; stream?: boolean } }>();
+      const hello = await host.nextJson<{ t: string; capabilities: { dgram: string; p2p?: string; stream?: boolean } }>();
       expect(hello.t).toBe("hello");
-      expect(hello.capabilities).toEqual({ dgram: "none", stream: true });
+      expect(hello.capabilities).toEqual({ dgram: "none", p2p: "signal", stream: true });
 
       host.send("ping");
       expect(await host.nextText()).toBe("pong");
