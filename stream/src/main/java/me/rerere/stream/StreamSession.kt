@@ -41,7 +41,7 @@ class StreamSession(private val host: StreamHost, private val app: StreamApp, pr
     private val finished = CountDownLatch(1)
     @Volatile private var stop = CountDownLatch(1)
     @Volatile private var bridge = TcpBridge(host.connector)
-    private val udpBridge = udpTransport?.let { UdpBridge(it) }
+    private val udpBridge = udpTransport?.let { UdpBridge(it, onTransportClosed = ::onUdpTransportClosed) }
     @Volatile private var currentSurface: Surface? = surface
     @Volatile private var stage = 0
     @Volatile private var failure: StreamState.Failed? = null
@@ -166,6 +166,15 @@ class StreamSession(private val host: StreamHost, private val app: StreamApp, pr
     }
     private fun remaining(deadline: Long) = ((deadline - System.nanoTime()) / 1_000_000).coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
     private fun interruptOwned() = synchronized(processLock) { if (active === this && nativeActive) StreamNative.interrupt() }
+    private fun onUdpTransportClosed() {
+        if (closed.get()) return
+        if (failure == null) {
+            failure = StreamState.Failed(StreamFailureReason.UDP_UNREACHABLE, stage, -204)
+        }
+        stop.countDown()
+        bridge.close()
+        interruptOwned()
+    }
     // JNI callbacks, only called while this session owns common-c.
     private fun receivedUdpBytes(bytes: Long) { received.addAndGet(bytes) }
     private fun setupAudio(rate: Int, channels: Int, streams: Int, coupled: Int, samples: Int, mapping: ByteArray) {

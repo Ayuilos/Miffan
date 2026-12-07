@@ -45,6 +45,7 @@ internal data class StreamOpenResult(
     val address: String? = null,
     val relayMediaKbps: Int? = null,
     val datagramPath: StateFlow<RelayDatagramPath>? = null,
+    val p2pPunchFailed: Boolean = false,
 )
 
 internal class RemoteStreamEngine(private val identities: RemoteStreamIdentityStore, private val routes: RemoteStreamRoutes, private val context: Context) {
@@ -142,10 +143,15 @@ internal class RemoteStreamEngine(private val identities: RemoteStreamIdentitySt
             val relayError = generateSequence(error) { it.cause }.take(16)
                 .filterIsInstance<RelayException>().firstOrNull() ?: throw error
             return@runPreflightAndOpen when (relayError.reason) {
-                "dgram_disabled", "dgram_unsupported" ->
+                "dgram_disabled", "dgram_unsupported", "media_disabled" ->
                     StreamOpenResult(fallback = RemoteStreamFallback(RemoteStreamFallbackReason.RELAY))
                 RelayException.UNREACHABLE, "udp_unreachable" ->
                     StreamOpenResult(fallback = RemoteStreamFallback(RemoteStreamFallbackReason.UDP_UNREACHABLE, "Relay UDP unreachable"))
+                "p2p_unreachable" ->
+                    StreamOpenResult(
+                        fallback = RemoteStreamFallback(RemoteStreamFallbackReason.UDP_UNREACHABLE, "P2P UDP unreachable"),
+                        p2pPunchFailed = true,
+                    )
                 else -> throw relayError
             }
         }
@@ -165,9 +171,10 @@ internal class RemoteStreamEngine(private val identities: RemoteStreamIdentitySt
             throw error
         }
         if (outcome.session != null) {
+            val p2pDirect = dgram.path.value as? RelayDatagramPath.P2pDirect
             outcome.copy(
-                address = "${dgram.udpHost}:${dgram.udpPort}",
-                relayMediaKbps = dgram.ready.pace.kbps,
+                address = p2pDirect?.peerAddress ?: dgram.udpHost?.let { "$it:${dgram.udpPort}" },
+                relayMediaKbps = if (dgram.p2pOnly) null else dgram.ready.pace.kbps,
                 datagramPath = dgram.path,
             )
         } else {

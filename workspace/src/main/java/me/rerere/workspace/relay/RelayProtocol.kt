@@ -54,6 +54,7 @@ data class RelayCapabilities(
     val udpPort: Int? = null,
     val udpHost: String? = null,
     val p2p: String? = null,
+    val p2pDgram: Boolean = false,
     val stream: Boolean = false,
 )
 

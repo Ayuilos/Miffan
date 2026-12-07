@@ -12,6 +12,7 @@ export interface Opts {
   token?: string;
   dgram?: boolean;
   p2p?: boolean;
+  p2pDgram?: boolean;
 }
 
 const auth = (o?: Opts): Record<string, string> => (o?.token ? { authorization: `Bearer ${o.token}` } : {});
@@ -21,6 +22,7 @@ export interface Capabilities {
   udpPort?: number;
   udpHost?: string;
   p2p?: string;
+  p2pDgram?: boolean;
   stream?: boolean;
 }
 
@@ -91,6 +93,7 @@ export class HostControl {
         sig: await k.signChallenge(host, nonce),
         ...(opts?.dgram ? { dgram: true } : {}),
         ...(opts?.p2p ? { p2p: true } : {}),
+        ...(opts?.p2pDgram ? { p2pDgram: true } : {}),
       }),
     );
     const hello = await conn.nextJson<HelloMsg>();

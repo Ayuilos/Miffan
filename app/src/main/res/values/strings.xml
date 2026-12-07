@@ -2361,6 +2361,7 @@
   <string name="workspace_screen_stream_reason_local_network" tools:ignore="MissingTranslation">Miffan has no permission to reach the local network</string>
   <string name="workspace_screen_stream_reason_other" tools:ignore="MissingTranslation">the connection failed</string>
   <string name="workspace_screen_stream_reason_relay">you are connected through a relay, which can\'t carry the high-performance picture yet</string>
+  <string name="workspace_screen_stream_reason_p2p_no_stream">connected over P2P direct, but this relay or computer connector does not support P2P high-performance streaming yet</string>
   <string name="workspace_screen_relay_stream_only">Away from home, your partner can still use this computer, but its screen can only be shown on the same network for now.</string>
   <string name="workspace_screen_relay_media_disabled">This relay doesn\'t offer screen viewing. Your partner can still use the computer; to see the screen, connect from the same network or use your own relay.</string>
   <string name="workspace_screen_relay_quota">This computer has used up its screen time on the relay for now. Your partner can still use the computer.</string>

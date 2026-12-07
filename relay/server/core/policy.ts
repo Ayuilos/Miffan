@@ -28,6 +28,8 @@ export interface SessionRequest {
   hostDgram?: boolean;
   /** True when the online connector declared `p2p: true` in `auth`. */
   hostP2p?: boolean;
+  /** True when the online connector declared `p2pDgram: true` in `auth` (P2P-only `media-dgram` without relay UDP). */
+  hostP2pDgram?: boolean;
 }
 
 function reject(reason: Reason, retryAfter?: number): Rejection {
@@ -36,13 +38,17 @@ function reject(reason: Reason, retryAfter?: number): Rejection {
 
 export function checkNewSession(r: SessionRequest): Rejection | null {
   if (!r.hostOnline) return reject("host_offline", 30);
-  const mch = meterChannel(r.ch);
-  if (mch === "media" && !r.policy.media.allowed) return reject("media_disabled");
+  const p2pOnlyDgram = r.ch === "media-dgram" && !r.dgramEnabled && Boolean(r.hostP2pDgram);
+  const mch = p2pOnlyDgram ? "control" : meterChannel(r.ch);
   if (r.ch === "media-dgram") {
-    if (!r.dgramEnabled) return reject("dgram_disabled");
-    if (!r.hostDgram) return reject("dgram_unsupported");
+    if (r.dgramEnabled) {
+      if (!r.hostDgram) return reject("dgram_unsupported");
+    } else if (!r.hostP2pDgram) {
+      return reject("dgram_disabled");
+    }
   }
   if (r.ch === "p2p" && !r.hostP2p) return reject("p2p_unsupported");
+  if (mch === "media" && !r.policy.media.allowed) return reject("media_disabled");
   if (r.budget === "closed") return reject("relay_busy", secondsUntil(nextUtcMidnight(r.now), r.now));
   if (mch === "media" && r.budget === "media_paused") return reject("relay_busy", secondsUntil(nextUtcMidnight(r.now), r.now));
   const q = quotaStatus(r.policy, r.counted, mch, r.now);

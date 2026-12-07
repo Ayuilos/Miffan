@@ -129,6 +129,8 @@ export interface HostAtt {
   dgram?: boolean;
   /** Whether this connector declared P2P support (`"p2p": true`) in `auth`. */
   p2p?: boolean;
+  /** Whether this connector declared P2P-only datagram support (`"p2pDgram": true`) in `auth`. */
+  p2pDgram?: boolean;
   /** Source address of a host that is not registered yet; counted (and dropped) once it authenticates. */
   reg?: string;
   /** Last `ping` the engine itself answered (Bun; the Worker answers pings without the engine). */
@@ -153,6 +155,8 @@ export interface SessAtt {
   ct?: string;
   /** Base64url 16-byte host UDP token (stored on app socket while pairing). */
   ht?: string;
+  /** Set to 1 on `ch=media-dgram` sessions in P2P-only signaling mode (no relay UDP forwarding). */
+  p2pOnly?: 1;
   p: PendAtt;
   x?: 1;
 }
@@ -204,7 +208,7 @@ export class Engine {
       const a = s.att();
       if (!this.hid) this.hid = a.hid;
       if (a.role === "host") continue;
-      this.pend[meterChannel(a.ch)] += a.p.b;
+      this.pend[a.p2pOnly ? "control" : meterChannel(a.ch)] += a.p.b;
       this.pend.minutes += a.p.m;
       this.pend.msgs += a.p.n ?? 0;
       this.pend.reqs += a.p.o ?? 0;
@@ -230,8 +234,8 @@ export class Engine {
     return (entry[role] ??= new RateWindow());
   }
 
-  private allowanceFor(ch: Channel): number {
-    return meterChannel(ch) === "control" ? this.allowances.control : this.allowances.media;
+  private allowanceFor(ch: Channel, p2pOnly = false): number {
+    return (p2pOnly ? "control" : meterChannel(ch)) === "control" ? this.allowances.control : this.allowances.media;
   }
 
   private capabilities() {
@@ -368,13 +372,15 @@ export class Engine {
       dgramEnabled: this.p.dgram?.mode === "udp",
       hostDgram: host ? (host.att() as HostAtt).dgram === true : false,
       hostP2p: host ? (host.att() as HostAtt).p2p === true : false,
+      hostP2pDgram: host ? (host.att() as HostAtt).p2pDgram === true : false,
     });
     if (rej || !host) {
       this.log("session_refused", { reason: rej?.reason });
       return reject(rej!.reason, rej!.retryAfter, rej!.status);
     }
     const sid = randomSid();
-    const needsUdpTokens = route.ch === "media-dgram" || (route.ch === "p2p" && this.p.dgram?.mode === "udp");
+    const p2pOnlyDgram = route.ch === "media-dgram" && this.p.dgram?.mode !== "udp";
+    const needsUdpTokens = (route.ch === "media-dgram" || route.ch === "p2p") && this.p.dgram?.mode === "udp";
     let ct: string | undefined;
     let ht: string | undefined;
     if (needsUdpTokens) {
@@ -390,6 +396,7 @@ export class Engine {
       paired: false,
       lb: now,
       ...(ct && ht ? { ct, ht } : {}),
+      ...(p2pOnlyDgram ? { p2pOnly: 1 as const } : {}),
       p: { b: 0, m: 0, lm: 0, d: this.dayStr(now), o: 1 },
     };
     const res = rc.accept(["c", `c:${sid}`], att, () => {});
@@ -400,7 +407,7 @@ export class Engine {
         t: "open",
         sid,
         ch: route.ch,
-        pace: paceFor(this.cfg, route.ch),
+        pace: paceFor(this.cfg, p2pOnlyDgram ? "control" : route.ch),
       };
       if (needsUdpTokens && this.p.dgram && ht) {
         openMsg.udp = {
@@ -427,25 +434,29 @@ export class Engine {
     let udpReady: { port: number; host?: string; token: string } | undefined;
     let registerUdp: (() => void) | undefined;
     if (ca.ch === "media-dgram") {
-      const ct = ca.ct ? b64uDecode(ca.ct) : null;
-      const ht = ca.ht ? b64uDecode(ca.ht) : null;
-      if (!ct || !ht || !this.p.dgram || this.p.dgram.mode !== "udp") {
+      if (this.p.dgram?.mode === "udp") {
+        const ct = ca.ct ? b64uDecode(ca.ct) : null;
+        const ht = ca.ht ? b64uDecode(ca.ht) : null;
+        if (!ct || !ht) {
+          return reject("dgram_disabled", undefined, 403);
+        }
+        const dgram = this.p.dgram;
+        registerUdp = () =>
+          dgram.register(
+            route.sid,
+            ct,
+            ht,
+            (role, bytes) => this.onUdpForward(route.sid, role, bytes),
+            (role) => this.onUdpKeepalive(route.sid, role),
+          );
+        udpReady = {
+          port: dgram.port,
+          ...(dgram.host ? { host: dgram.host } : {}),
+          token: ca.ct!,
+        };
+      } else if (!ca.p2pOnly) {
         return reject("dgram_disabled", undefined, 403);
       }
-      const dgram = this.p.dgram;
-      registerUdp = () =>
-        dgram.register(
-          route.sid,
-          ct,
-          ht,
-          (role, bytes) => this.onUdpForward(route.sid, role, bytes),
-          (role) => this.onUdpKeepalive(route.sid, role),
-        );
-      udpReady = {
-        port: dgram.port,
-        ...(dgram.host ? { host: dgram.host } : {}),
-        token: ca.ct!,
-      };
     } else if (ca.ch === "p2p" && ca.ct && ca.ht && this.p.dgram?.mode === "udp") {
       const ct = b64uDecode(ca.ct);
       const ht = b64uDecode(ca.ht);
@@ -469,6 +480,7 @@ export class Engine {
       at: now,
       paired: true,
       lb: now,
+      ...(ca.p2pOnly ? { p2pOnly: 1 as const } : {}),
       p: { b: 0, m: 0, lm: 0, d: this.dayStr(now), o: 1 },
     };
     const res = rc.accept(["h", `h:${route.sid}`], att, () => {});
@@ -481,7 +493,7 @@ export class Engine {
         t: "ready",
         sid: route.sid,
         ch: ca.ch,
-        pace: paceFor(this.cfg, ca.ch),
+        pace: paceFor(this.cfg, ca.p2pOnly ? "control" : ca.ch),
         capabilities: this.capabilities(),
         policy: publicPolicy(this.cfg),
         usage: this.usage(now),
@@ -593,11 +605,13 @@ export class Engine {
     let sig: Bytes | null = null;
     let dgram = false;
     let p2p = false;
+    let p2pDgram = false;
     try {
-      const j = JSON.parse(msg) as { t?: unknown; sig?: unknown; dgram?: unknown; p2p?: unknown };
+      const j = JSON.parse(msg) as { t?: unknown; sig?: unknown; dgram?: unknown; p2p?: unknown; p2pDgram?: unknown };
       if (j.t === "auth" && typeof j.sig === "string") sig = b64uDecode(j.sig);
       dgram = j.dgram === true;
       p2p = j.p2p === true;
+      p2pDgram = j.p2pDgram === true;
     } catch {
       // falls through to the rejection below
     }
@@ -631,7 +645,15 @@ export class Engine {
     const usage = this.usage();
     const level = this.usageKey(usage);
     const { reg: _reg, ...rest } = cur;
-    s.setAtt({ ...rest, authed: true, nonce: "", ub: level, dgram, ...(p2p ? { p2p: true } : {}) });
+    s.setAtt({
+      ...rest,
+      authed: true,
+      nonce: "",
+      ub: level,
+      dgram,
+      ...(p2p ? { p2p: true } : {}),
+      ...(p2pDgram ? { p2pDgram: true } : {}),
+    });
     // The control connection's upgrade and its auth message, counted only once the host is known.
     this.countRequest();
     this.unreported.reqs += requestUnits(1, 0);
@@ -673,8 +695,8 @@ export class Engine {
     }
     const text = typeof msg === "string";
     let next = a;
-    if (!text && a.ch === "p2p") {
-      // PROTOCOL §5.7: `ch=p2p` carries handshake and signed P2P signaling text only.
+    if (!text && (a.ch === "p2p" || a.p2pOnly)) {
+      // PROTOCOL §5.7: `ch=p2p` and P2P-only `ch=media-dgram` carry handshake and signed P2P signaling text only.
       this.p.dgram?.unregister(a.sid);
       this.shut(s, CLOSE_CODE.early_frame, "bad_request");
       this.peerClosed(a);
@@ -700,7 +722,7 @@ export class Engine {
     // Binary bytes are held to the channel's pace; every frame, text or binary, counts against the
     // frame limit, because the platform bills each received message (PROTOCOL §6.2).
     const binBytes = text ? 0 : bytes;
-    if (win.wouldExceed(now, binBytes, this.allowanceFor(a.ch), LIMITS.maxFramesPerWindow)) {
+    if (win.wouldExceed(now, binBytes, this.allowanceFor(a.ch, Boolean(a.p2pOnly)), LIMITS.maxFramesPerWindow)) {
       this.log("rate_limited", { ch: a.ch });
       this.closeSession(a.sid, CLOSE_CODE.rate_limited, "rate_limited");
       return;
@@ -776,7 +798,7 @@ export class Engine {
       this.pendDay = day;
     }
     const wasEmpty = pendingIsEmpty(this.pend);
-    this.pend[meterChannel(a.ch)] += bytes;
+    this.pend[a.p2pOnly ? "control" : meterChannel(a.ch)] += bytes;
     // Updated in place (`a` is this socket's own copy of its attachment) to avoid two object spreads per frame.
     const next = a;
     if (binary) next.lb = now;
@@ -902,7 +924,7 @@ export class Engine {
     if (verdict) {
       for (const s of this.p.sockets("c")) {
         const a = s.att();
-        if (a.role === "c" && meterChannel(a.ch) === "media" && !a.x) {
+        if (a.role === "c" && !a.p2pOnly && meterChannel(a.ch) === "media" && !a.x) {
           this.log("session_cut", { reason: verdict.code });
           if (verdict.code === "relay_busy") this.closeSession(a.sid, CLOSE_CODE.relay_busy, "relay_busy");
           else this.closeSession(a.sid, CLOSE_CODE.quota_exhausted, "quota_exhausted");
@@ -972,12 +994,12 @@ export class Engine {
   private hasLiveMediaSessions(): boolean {
     return this.live("c").some((s) => {
       const a = s.att();
-      return a.role === "c" && a.paired && meterChannel(a.ch) === "media";
+      return a.role === "c" && a.paired && !a.p2pOnly && meterChannel(a.ch) === "media";
     });
   }
 
   private idleDeadline(a: SessAtt): number | null {
-    if (a.ch === "p2p") {
+    if (a.ch === "p2p" || a.p2pOnly) {
       return a.at + LIMITS.p2pMaxLifetimeMs;
     }
     const idleMs = this.cfg.policy.limits.idleTimeoutS * 1000;

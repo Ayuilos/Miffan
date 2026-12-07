@@ -649,9 +649,13 @@ class RemoteScreenRepository(
      * The relay media-channel session for a screen over a relay. Relay refusals become
      * [RemoteScreenProblem.RELAY_SCREEN_UNAVAILABLE] with the relay's reason code.
      */
-    private suspend fun openRelayMedia(hostId: String, control: RemoteWorkspaceSession): RemoteWorkspaceSession =
+    private suspend fun openRelayMedia(
+        hostId: String,
+        control: RemoteWorkspaceSession,
+        allowP2pWait: Boolean = true,
+    ): RemoteWorkspaceSession =
         try {
-            workspaces.openRelayMediaSession(hostId, control)
+            workspaces.openRelayMediaSession(hostId, control, allowP2pWait = allowP2pWait)
                 ?: throw RemoteScreenUnavailableException(RemoteScreenProblem.RELAY_SCREEN_UNAVAILABLE, "host_offline")
         } catch (error: CancellationException) {
             throw error
@@ -720,16 +724,16 @@ class RemoteScreenRepository(
             val tryRelayedStream = (relayed || p2pQuic != null) && relayDgram && streamRequested
             // Every screen without UDP stream through a relay runs on the relay's media channel: open
             // that session while the computer is probed below. Closed again if unused.
-            val earlyMedia = if (relayed && !tryRelayedStream) EarlyOpen(callerJob) {
-                openRelayMedia(host.id, ssh)
+            val earlyMedia = if (relayed && !tryRelayedStream && !windows) EarlyOpen(callerJob) {
+                openRelayMedia(host.id, ssh, allowP2pWait = true)
             } else null
             // The UDP media session of a relayed stream is opened while the computer is probed below,
             // not after it (each step costs round trips through the relay). Closed again if unused.
             val earlyDgram = if (tryRelayedStream) EarlyOpen(callerJob) {
                 workspaces.openRelayDatagramSession(host.id, ssh) ?: throw RelayException("host_offline")
             } else null
-            suspend fun takeRelayMedia(): RemoteWorkspaceSession =
-                earlyMedia?.take() ?: openRelayMedia(host.id, ssh)
+            suspend fun takeRelayMedia(allowP2pWait: Boolean = true): RemoteWorkspaceSession =
+                earlyMedia?.take() ?: openRelayMedia(host.id, ssh, allowP2pWait = allowP2pWait)
             try {
             if (windows) clipboard = WindowsClipboardChannel { ssh.openProcess(screenHelperCommand(ssh.platform, "clip serve")) }
             val endpoint = if (windows) RemoteScreenEndpoint.Helper else configuredEndpoint
@@ -821,19 +825,29 @@ class RemoteScreenRepository(
             earlyDgram?.close()
 
             val usesRelayInfrastructure = relayed || p2pQuic != null
+            val p2pPunchFailed = relayedAttempt?.p2pPunchFailed == true
+            val resolvedMedia = if (!windows && relayed) {
+                runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) {
+                    takeRelayMedia(allowP2pWait = !p2pPunchFailed)
+                }
+            } else null
+            try {
+            val activeP2pQuic = (resolvedMedia?.route as? RemoteRoute.P2pQuic) ?: p2pQuic
+            val mediaIsP2p = activeP2pQuic != null
 
-            // Through a relay (or host-level P2P QUIC) without UDP stream, a computer with cua-driver shows still pictures.
-            if (usesRelayInfrastructure && (stream.snapshot || windows)) {
+            // Through a true relay (not P2P direct) without UDP stream, a computer with cua-driver shows still
+            // pictures when snapshot mode is enabled (or on Windows, which has no VNC/RDP fallback).
+            if (usesRelayInfrastructure && ((stream.snapshot && !mediaIsP2p) || windows)) {
                 val probed = getProbed()
                 if (probed?.cua?.ok == true) {
-                    val media = if (p2pQuic != null) {
-                        null
-                    } else {
-                        runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) { takeRelayMedia() }
-                    }
+                    val media = resolvedMedia ?: if (relayed) {
+                        runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) {
+                            takeRelayMedia(allowP2pWait = !p2pPunchFailed)
+                        }
+                    } else null
                     val snapshotSession = media ?: ssh
                     relayMediaKbps = (snapshotSession.route as? RemoteRoute.Relay)?.socket?.ready?.pace?.kbps
-                    (snapshotSession.route as? RemoteRoute.P2pQuic)?.let { activeP2p ->
+                    ((snapshotSession.route as? RemoteRoute.P2pQuic) ?: activeP2pQuic)?.let { activeP2p ->
                         if (datagramPath == null) {
                             datagramPath = kotlinx.coroutines.flow.MutableStateFlow<RelayDatagramPath>(
                                 RelayDatagramPath.P2pDirect(activeP2p.tunnel.peerAddress, activeP2p.tunnel.rttMillis),
@@ -841,9 +855,17 @@ class RemoteScreenRepository(
                         }
                     }
                     return@openLeasedRemote try {
-                        openSnapshot(snapshotSession, host.name, sink, windows, detected == RemoteScreenPlatform.MACOS, stream.quality.snapshotQuality())
+                        openSnapshot(
+                            media = snapshotSession,
+                            closeOnExit = media,
+                            name = host.name,
+                            sink = sink,
+                            windows = windows,
+                            macos = detected == RemoteScreenPlatform.MACOS,
+                            quality = stream.quality.snapshotQuality(),
+                        )
                     } catch (error: Throwable) {
-                        media?.close()
+                        if (media !== resolvedMedia) media?.close()
                         throw error
                     }
                 }
@@ -854,8 +876,12 @@ class RemoteScreenRepository(
                 }
                 throw windowsStreamUnavailable(relayedAttempt.fallback)
             }
-            val attempt = relayedAttempt ?: if (usesRelayInfrastructure) {
-                StreamOpenResult(fallback = RemoteStreamFallback(RemoteStreamFallbackReason.RELAY).takeIf { streamRequested })
+            val rawAttempt = relayedAttempt ?: if (usesRelayInfrastructure) {
+                StreamOpenResult(
+                    fallback = RemoteStreamFallback(
+                        if (mediaIsP2p) RemoteStreamFallbackReason.P2P_NO_STREAM else RemoteStreamFallbackReason.RELAY,
+                    ).takeIf { streamRequested },
+                )
             } else runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) {
                 attemptRemoteStream(streamRequested) {
                     if (detected !in setOf(RemoteScreenPlatform.LINUX, RemoteScreenPlatform.MACOS, RemoteScreenPlatform.WINDOWS)) return@attemptRemoteStream StreamOpenResult(
@@ -899,21 +925,22 @@ class RemoteScreenRepository(
                     catch (_: Exception) { StreamOpenResult(fallback = RemoteStreamFallback(RemoteStreamFallbackReason.OTHER)) }
                 }
             }
+            val attempt = if (mediaIsP2p && rawAttempt.fallback?.reason == RemoteStreamFallbackReason.RELAY) {
+                rawAttempt.copy(fallback = rawAttempt.fallback.copy(reason = RemoteStreamFallbackReason.P2P_NO_STREAM))
+            } else rawAttempt
             streamFallback = attempt.fallback
             streamAddress = attempt.address
             if (attempt.session != null) return@openLeasedRemote attempt.session
             if (windows) throw windowsStreamUnavailable(attempt.fallback)
             val protocol = machine?.let { selectDesktopProtocol(selection, it, endpoint) } ?: RemoteDesktopProtocol.VNC
-            val media = if (relayed) runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) { takeRelayMedia() } else null
+            val media = resolvedMedia
             val tunnel = media ?: ssh
             relayMediaKbps = (media?.route as? RemoteRoute.Relay)?.socket?.ready?.pace?.kbps
-            val activeP2pQuic = (media?.route as? RemoteRoute.P2pQuic) ?: p2pQuic
             if (activeP2pQuic != null && datagramPath == null) {
                 datagramPath = kotlinx.coroutines.flow.MutableStateFlow<RelayDatagramPath>(
                     RelayDatagramPath.P2pDirect(activeP2pQuic.tunnel.peerAddress, activeP2pQuic.tunnel.rttMillis),
                 )
             }
-            try {
             if (protocol == RemoteDesktopProtocol.RDP) {
                 val password = credentials.getOrCreateRdp(host.id)
                 val started = startHelperRdp(ssh, password)
@@ -956,7 +983,7 @@ class RemoteScreenRepository(
                     VncDesktopSession(RemoteScreenSession(stream.input, stream.output, closeStream, auth, jpeg, options, sink))
                 } catch (error: Throwable) { stream.close(); throw error }
             }
-            } catch (error: Throwable) { media?.close(); throw error }
+            } catch (error: Throwable) { resolvedMedia?.close(); throw error }
             } finally {
                 earlyMedia?.close() // no-op once taken
                 earlyDgram?.close()
@@ -986,15 +1013,15 @@ class RemoteScreenRepository(
      * and the helper's `snapshot serve` for the pictures.
      */
     private fun openSnapshot(
-        media: RemoteWorkspaceSession, name: String, sink: RemoteScreenFrameSink, windows: Boolean, macos: Boolean,
-        quality: SnapshotQuality,
+        media: RemoteWorkspaceSession, closeOnExit: Closeable?, name: String, sink: RemoteScreenFrameSink,
+        windows: Boolean, macos: Boolean, quality: SnapshotQuality,
     ): SnapshotDesktopSession {
         // Two exec channels: open them side by side, each costs round trips through the relay.
         val (pictures, process) = openInParallel(
             { media.openProcess(screenHelperCommand(media.platform, "snapshot serve")) },
             { media.openProcess(screenHelperCommand(media.platform, "cua")) },
         )
-        return SnapshotDesktopSession(process, pictures, sink, name, macos, windows, quality, onClose = { media.close() })
+        return SnapshotDesktopSession(process, pictures, sink, name, macos, windows, quality, onClose = { closeOnExit?.close() })
     }
 
     /**

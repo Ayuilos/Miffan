@@ -27,6 +27,7 @@ internal class RelayP2pPuncher(
     private val allowLoopback: Boolean,
     private val directTimeoutMillis: Long = DEFAULT_DIRECT_TIMEOUT_MILLIS,
     private val keepaliveIntervalMillis: Long = DEFAULT_KEEPALIVE_INTERVAL_MILLIS,
+    private val onDirectLost: (() -> Unit)? = null,
 ) {
     internal data class ActivePeer(
         val addr: InetSocketAddress,
@@ -39,6 +40,14 @@ internal class RelayP2pPuncher(
 
     @Volatile
     var activeDirect: ActivePeer? = null
+        private set
+
+    @Volatile
+    var lastActiveDirectAddr: InetSocketAddress? = null
+        private set
+
+    @Volatile
+    var repliedToHostPing: Boolean = false
         private set
 
     @Volatile
@@ -86,6 +95,7 @@ internal class RelayP2pPuncher(
             closed = true
             cancelBurstLocked()
             activeDirect = null
+            lastActiveDirectAddr = null
             _path.value = RelayDatagramPath.Relay
             exec = scheduler
             scheduler = null
@@ -140,11 +150,13 @@ internal class RelayP2pPuncher(
 
     fun handlePunchPacket(packet: ByteArray, length: Int, src: InetSocketAddress): Boolean {
         val decoded = RelayP2pCrypto.decodePunchPacket(keys, RelayP2pCrypto.DIR_HOST, packet, length) ?: return false
+        if (!isAllowedCandidateAddress(src.address, allowLoopback)) return true
         val now = System.nanoTime()
         when (decoded.kind) {
             RelayP2pCrypto.PUNCH_PING -> {
                 var allowReply = false
                 var pingBack = false
+                val cur = activeDirect
                 synchronized(lock) {
                     if (closed) return true
                     if (now - pongWindowStartNanos >= 1_000_000_000L) {
@@ -155,21 +167,20 @@ internal class RelayP2pPuncher(
                         pongCount++
                         allowReply = true
                     }
-                    if (isAllowedCandidateAddress(src.address, allowLoopback)) {
-                        addCandidateLocked(src)
-                    }
-                    if (activeDirect == null) {
+                    addCandidateLocked(src)
+                    if (allowReply && (cur == null || !sameEndpoint(cur.addr, src))) {
                         pingBack = true
                     }
                 }
-                val cur = activeDirect
                 if (cur != null && sameEndpoint(cur.addr, src)) {
                     lastDirectRecvNanos = now
                     lastDirectActivityNanos = now
                 }
                 if (allowReply) {
                     val pong = RelayP2pCrypto.encodePunchPacket(keys, RelayP2pCrypto.PUNCH_PONG, RelayP2pCrypto.DIR_CLIENT, decoded.nonce)
-                    runCatching { udpSocket.send(DatagramPacket(pong, pong.size, src)) }
+                    if (runCatching { udpSocket.send(DatagramPacket(pong, pong.size, src)) }.isSuccess) {
+                        repliedToHostPing = true
+                    }
                 }
                 if (pingBack) {
                     sendPing(src)
@@ -184,24 +195,35 @@ internal class RelayP2pPuncher(
                     if (closed) return true
                     val pending = pendingPings.remove(nonceKey) ?: return true
                     val rttMs = ((now - pending.sentNanos) / 1_000_000L).coerceAtLeast(0L)
-                    lastDirectRecvNanos = now
-                    lastDirectActivityNanos = now
-
+                    val prevRecvNanos = lastDirectRecvNanos
                     val cur = activeDirect
                     when {
                         cur == null -> {
+                            lastDirectRecvNanos = now
+                            lastDirectActivityNanos = now
                             activeDirect = ActivePeer(src, display, rttMs, now)
+                            lastActiveDirectAddr = src
                             _path.value = RelayDatagramPath.P2pDirect(display, rttMs)
                             cancelBurstLocked()
                         }
                         sameEndpoint(cur.addr, src) -> {
+                            lastDirectRecvNanos = now
+                            lastDirectActivityNanos = now
                             activeDirect = cur.copy(rttMillis = rttMs)
+                            lastActiveDirectAddr = src
                             _path.value = RelayDatagramPath.P2pDirect(cur.displayAddress, rttMs)
                         }
-                        now - cur.promotedNanos >= SWITCH_HYSTERESIS_NANOS &&
-                            rttMs + SWITCH_MIN_IMPROVE_MILLIS < (cur.rttMillis ?: Long.MAX_VALUE) -> {
-                            activeDirect = ActivePeer(src, display, rttMs, now)
-                            _path.value = RelayDatagramPath.P2pDirect(display, rttMs)
+                        else -> {
+                            val betterRtt = now - cur.promotedNanos >= SWITCH_HYSTERESIS_NANOS &&
+                                rttMs + SWITCH_MIN_IMPROVE_MILLIS < (cur.rttMillis ?: Long.MAX_VALUE)
+                            val staleCur = prevRecvNanos > 0L && now - prevRecvNanos >= 2L * keepaliveIntervalMillis * 1_000_000L
+                            if (betterRtt || staleCur) {
+                                lastDirectRecvNanos = now
+                                lastDirectActivityNanos = now
+                                activeDirect = ActivePeer(src, display, rttMs, now)
+                                lastActiveDirectAddr = src
+                                _path.value = RelayDatagramPath.P2pDirect(display, rttMs)
+                            }
                         }
                     }
                 }
@@ -238,6 +260,7 @@ internal class RelayP2pPuncher(
     }
 
     private fun onWatchdogTick() {
+        var lost = false
         synchronized(lock) {
             if (closed) return
             if (activeDirect == null) return
@@ -246,15 +269,22 @@ internal class RelayP2pPuncher(
             if (last > 0L && now - last > directTimeoutMillis * 1_000_000L) {
                 activeDirect = null
                 _path.value = RelayDatagramPath.Relay
-                val canRepunch = repunchCount < MAX_REPUNCH_CYCLES &&
-                    (lastRepunchNanos == 0L || now - lastRepunchNanos >= REPUNCH_COOLDOWN_NANOS)
-                val exec = scheduler
-                if (canRepunch && candidates.isNotEmpty() && exec != null) {
-                    repunchCount++
-                    lastRepunchNanos = now
-                    scheduleBurstLocked(exec)
+                if (onDirectLost != null) {
+                    lost = true
+                } else {
+                    val canRepunch = repunchCount < MAX_REPUNCH_CYCLES &&
+                        (lastRepunchNanos == 0L || now - lastRepunchNanos >= REPUNCH_COOLDOWN_NANOS)
+                    val exec = scheduler
+                    if (canRepunch && candidates.isNotEmpty() && exec != null) {
+                        repunchCount++
+                        lastRepunchNanos = now
+                        scheduleBurstLocked(exec)
+                    }
                 }
             }
+        }
+        if (lost) {
+            onDirectLost?.invoke()
         }
     }
 
@@ -302,6 +332,10 @@ internal class RelayP2pPuncher(
         private const val MAX_REPUNCH_CYCLES = 3
 
         private val BURST_DELAYS_MILLIS = longArrayOf(0L, 150L, 350L, 700L, 1200L, 2000L, 3500L, 5500L, 8000L)
+        private val VIRTUAL_BRIDGE_PREFIXES = listOf(
+            "docker", "br-", "veth", "virbr", "vmnet", "vboxnet",
+            "cni", "flannel", "podman", "kube", "wsl", "vethernet",
+        )
 
         internal fun parseReflexAck(
             buf: ByteArray,
@@ -328,12 +362,66 @@ internal class RelayP2pPuncher(
             return runCatching { InetSocketAddress(InetAddress.getByAddress(ipBytes), port) }.getOrNull()
         }
 
+        private fun isVirtualBridgeInterface(name: String?): Boolean {
+            val n = name?.trim()?.lowercase() ?: return false
+            return VIRTUAL_BRIDGE_PREFIXES.any { n.startsWith(it) }
+        }
+
+        private fun isTailscaleAddress(addr: InetAddress): Boolean {
+            val bytes = addr.address
+            return when {
+                addr is Inet4Address && bytes.size == 4 ->
+                    (bytes[0].toInt() and 0xff) == 100 && (bytes[1].toInt() and 0xff) in 64..127
+                addr is Inet6Address && bytes.size == 16 ->
+                    (bytes[0].toInt() and 0xff) == 0xfd &&
+                        (bytes[1].toInt() and 0xff) == 0x7a &&
+                        (bytes[2].toInt() and 0xff) == 0x11 &&
+                        (bytes[3].toInt() and 0xff) == 0x5c &&
+                        (bytes[4].toInt() and 0xff) == 0xa1 &&
+                        (bytes[5].toInt() and 0xff) == 0xe0
+                else -> false
+            }
+        }
+
+        internal fun candidatePriority(ifaceName: String?, addr: InetAddress, allowLoopback: Boolean): Int {
+            if (isTailscaleAddress(addr) || (allowLoopback && addr.isLoopbackAddress)) return 0
+            if (isVirtualBridgeInterface(ifaceName)) return 4
+            if (addr is Inet4Address) return 1
+            if (addr is Inet6Address) {
+                val b0 = addr.address[0].toInt() and 0xff
+                if ((b0 and 0xe0) == 0x20) return 1
+                if ((b0 and 0xfe) == 0xfc) return 2
+            }
+            return 3
+        }
+
         internal fun gatherLocalCandidates(
             localPort: Int,
             srflx: InetSocketAddress?,
             allowLoopback: Boolean,
         ): List<RelayP2pCandidate> {
             if (localPort !in 1..65535) return emptyList()
+            val seenHost = HashSet<String>()
+            val ranked = ArrayList<Pair<String, Int>>()
+            runCatching {
+                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+                while (ifaces.hasMoreElements()) {
+                    val iface = ifaces.nextElement()
+                    if (!iface.isUp) continue
+                    if (iface.isLoopback && !allowLoopback) continue
+                    val addrs = iface.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (!isAllowedCandidateAddress(addr, allowLoopback)) continue
+                        val host = addr.hostAddress?.substringBefore('%') ?: continue
+                        if (seenHost.add(host)) {
+                            ranked += host to candidatePriority(iface.name, addr, allowLoopback)
+                        }
+                    }
+                }
+            }
+            ranked.sortBy { it.second }
+
             val seen = HashSet<String>()
             val out = ArrayList<RelayP2pCandidate>(MAX_CANDIDATES)
             val hostLimit = if (srflx != null) MAX_CANDIDATES - 1 else MAX_CANDIDATES
@@ -346,20 +434,9 @@ internal class RelayP2pPuncher(
                 }
             }
 
-            runCatching {
-                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
-                while (ifaces.hasMoreElements() && out.size < hostLimit) {
-                    val iface = ifaces.nextElement()
-                    if (!iface.isUp) continue
-                    if (iface.isLoopback && !allowLoopback) continue
-                    val addrs = iface.inetAddresses
-                    while (addrs.hasMoreElements() && out.size < hostLimit) {
-                        val addr = addrs.nextElement()
-                        if (!isAllowedCandidateAddress(addr, allowLoopback)) continue
-                        val host = addr.hostAddress?.substringBefore('%') ?: continue
-                        add(host, localPort, "host")
-                    }
-                }
+            for ((host, _) in ranked) {
+                if (out.size >= hostLimit) break
+                add(host, localPort, "host")
             }
 
             if (srflx != null && isAllowedCandidateAddress(srflx.address, allowLoopback)) {

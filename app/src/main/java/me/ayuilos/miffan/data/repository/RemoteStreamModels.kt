@@ -50,6 +50,8 @@ enum class RemoteStreamFallbackReason {
     UDP_UNREACHABLE, HOST_REJECTED, DECODER_UNSUPPORTED, LOCAL_NETWORK_PERMISSION, MAC_PERMISSIONS, DISPLAY_ASLEEP, SCREEN_LOCKED, OTHER,
     /** Connected through a relay, which carries no UDP picture yet. */
     RELAY,
+    /** Connected over P2P direct, but the relay or computer connector does not support P2P high-performance streaming yet. */
+    P2P_NO_STREAM,
 }
 class RemoteStreamCertificateChangedException(val expectedSha256: String, val actualSha256: String?) :
     RemoteScreenUnavailableException(RemoteScreenProblem.STREAM_CERTIFICATE_CHANGED, "Sunshine certificate fingerprint changed")

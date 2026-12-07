@@ -4031,6 +4031,7 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="im_thread_status_connecting">연결 중…</string>
   <string name="im_thread_status_connecting_slow">연결이 느림…</string>
   <string name="workspace_screen_stream_reason_relay">중계를 통해 연결되어 있어 고성능 화면은 아직 전송할 수 없습니다</string>
+  <string name="workspace_screen_stream_reason_p2p_no_stream">현재 P2P 직접 연결 중이지만, 이 중계 서버 또는 PC 클라이언트가 아직 P2P 고성능 스트리밍을 지원하지 않습니다</string>
   <string name="workspace_screen_relay_stream_only">외출 중에도 파트너가 이 컴퓨터를 사용할 수 있습니다. 다만 당분간 화면은 같은 네트워크에서만 볼 수 있습니다.</string>
   <string name="workspace_screen_relay_media_disabled">이 중계는 화면 보기를 지원하지 않습니다. 파트너는 컴퓨터를 계속 사용할 수 있습니다. 화면을 보려면 같은 네트워크에서 연결하거나 직접 만든 중계를 사용하세요.</string>
   <string name="workspace_screen_relay_quota">이 컴퓨터의 중계 화면 사용 시간을 모두 썼습니다. 파트너는 컴퓨터를 계속 사용할 수 있습니다.</string>

@@ -118,6 +118,7 @@ internal fun streamFallbackReason(resources: Resources, reason: RemoteStreamFall
     RemoteStreamFallbackReason.SCREEN_LOCKED -> R.string.workspace_screen_stream_reason_screen_locked
     RemoteStreamFallbackReason.OTHER -> R.string.workspace_screen_stream_reason_other
     RemoteStreamFallbackReason.RELAY -> R.string.workspace_screen_stream_reason_relay
+    RemoteStreamFallbackReason.P2P_NO_STREAM -> R.string.workspace_screen_stream_reason_p2p_no_stream
 })
 
 /**

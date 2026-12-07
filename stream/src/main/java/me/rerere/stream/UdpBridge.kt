@@ -39,6 +39,7 @@ internal object NativeDatagramPairOps : DatagramPairOps {
 internal class UdpBridge(
     private val transport: StreamUdpTransport,
     private val ops: DatagramPairOps = NativeDatagramPairOps,
+    private val onTransportClosed: (() -> Unit)? = null,
 ) : Closeable {
     private val closed = AtomicBoolean(false)
     private val channels = ConcurrentHashMap<Byte, Channel>()
@@ -118,6 +119,9 @@ internal class UdpBridge(
                     }
                     if (n < 0) {
                         resetChannels()
+                        if (!closed.get()) {
+                            runCatching { onTransportClosed?.invoke() }
+                        }
                         return@Thread
                     }
                     if (n == 0) continue

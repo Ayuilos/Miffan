@@ -91,6 +91,8 @@ func (c *connector) session(ctx context.Context, l *link, sid, ch string, p pace
 	}
 	nonce := b64u.EncodeToString(nonceRaw)
 	p2pUdp := ch == "media-dgram" && l.p2pCapable() == "udp"
+	p2pOnlyDgram := ch == "media-dgram" && udpInfo == nil && l.p2pCapable() != ""
+	p2pDgram := p2pUdp || p2pOnlyDgram
 	p2pQuic := ch == "p2p" && l.p2pCapable() != ""
 	if ch == "p2p" && !p2pQuic {
 		closeWith(closeError, "p2p_unsupported")
@@ -101,7 +103,7 @@ func (c *connector) session(ctx context.Context, l *link, sid, ch string, p pace
 	var hostQuicCert tls.Certificate
 	var hostQuicCertB64 string
 	challengeMsg := map[string]any{"t": "challenge", "v": 1, "nonce": nonce}
-	if p2pUdp {
+	if p2pDgram {
 		if priv, err := ecdh.X25519().GenerateKey(rand.Reader); err == nil {
 			hostEphPriv = priv
 			hostEphPubB64 = b64u.EncodeToString(priv.PublicKey().Bytes())

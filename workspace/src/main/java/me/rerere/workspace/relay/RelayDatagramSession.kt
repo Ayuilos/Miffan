@@ -31,21 +31,24 @@ import kotlinx.serialization.encodeToString
  */
 class RelayDatagramSession internal constructor(
     val controlSocket: RelaySocket,
-    val udpHost: String,
+    val udpHost: String?,
     val udpPort: Int,
-    clientToken: ByteArray,
+    clientToken: ByteArray?,
     private val udpSocket: DatagramSocket,
     private val keepaliveIntervalMillis: Long = KEEPALIVE_INTERVAL_MILLIS,
     private val p2pKeys: RelayP2pKeys? = controlSocket.p2pKeys,
     private val p2pUdp: Boolean = controlSocket.ready.capabilities?.p2p == "udp",
     p2pDirectTimeoutMillis: Long = RelayP2pPuncher.DEFAULT_DIRECT_TIMEOUT_MILLIS,
     p2pKeepaliveIntervalMillis: Long = RelayP2pPuncher.DEFAULT_KEEPALIVE_INTERVAL_MILLIS,
+    val p2pOnly: Boolean = false,
+    allowLoopbackOverride: Boolean = false,
 ) : Closeable {
-    private val token = clientToken.copyOf()
+    private val token: ByteArray? = clientToken?.copyOf()
     private val closed = AtomicBoolean(false)
+    private val detachedControl = AtomicBoolean(false)
     private val relayCandidates: List<InetSocketAddress>
     @Volatile
-    private var relayAddress: InetSocketAddress
+    private var relayAddress: InetSocketAddress?
     private val allowLoopback: Boolean
     private val p2pPuncher: RelayP2pPuncher?
     private val staticRelayPath = MutableStateFlow<RelayDatagramPath>(RelayDatagramPath.Relay).asStateFlow()
@@ -62,19 +65,30 @@ class RelayDatagramSession internal constructor(
     val path: StateFlow<RelayDatagramPath> get() = p2pPuncher?.path ?: staticRelayPath
 
     init {
-        require(token.size == TOKEN_SIZE) { "Client token must be $TOKEN_SIZE bytes" }
-        require(udpPort in 1..65535) { "Invalid UDP port $udpPort" }
+        if (p2pOnly) {
+            require(p2pKeys != null) { "P2P-only datagram session requires E2E P2P keys" }
+        } else {
+            require(token != null && token.size == TOKEN_SIZE) { "Client token must be $TOKEN_SIZE bytes" }
+            require(udpHost != null && udpPort in 1..65535) { "Invalid UDP endpoint $udpHost:$udpPort" }
+        }
         try {
-            val allResolved = runCatching { InetAddress.getAllByName(udpHost).toList() }
-                .getOrElse { listOf(InetAddress.getByName(udpHost)) }
-            val picked = buildList {
-                allResolved.firstOrNull { it is Inet6Address }?.let { add(InetSocketAddress(it, udpPort)) }
-                allResolved.firstOrNull { it is Inet4Address }?.let { add(InetSocketAddress(it, udpPort)) }
-                if (isEmpty()) add(InetSocketAddress(allResolved.first(), udpPort))
+            if (p2pOnly) {
+                relayCandidates = emptyList()
+                relayAddress = null
+                allowLoopback = allowLoopbackOverride
+            } else {
+                val resolvedHost = requireNotNull(udpHost)
+                val allResolved = runCatching { InetAddress.getAllByName(resolvedHost).toList() }
+                    .getOrElse { listOf(InetAddress.getByName(resolvedHost)) }
+                val picked = buildList {
+                    allResolved.firstOrNull { it is Inet6Address }?.let { add(InetSocketAddress(it, udpPort)) }
+                    allResolved.firstOrNull { it is Inet4Address }?.let { add(InetSocketAddress(it, udpPort)) }
+                    if (isEmpty()) add(InetSocketAddress(allResolved.first(), udpPort))
+                }
+                relayCandidates = picked
+                relayAddress = picked.first()
+                allowLoopback = picked.any { it.address.isLoopbackAddress } || allowLoopbackOverride
             }
-            relayCandidates = picked
-            relayAddress = picked.first()
-            allowLoopback = picked.any { it.address.isLoopbackAddress }
             runCatching { udpSocket.receiveBufferSize = SOCKET_BUFFER_BYTES }
             runCatching { udpSocket.sendBufferSize = SOCKET_BUFFER_BYTES }
             p2pPuncher = p2pKeys?.let { keys ->
@@ -84,6 +98,7 @@ class RelayDatagramSession internal constructor(
                     allowLoopback = allowLoopback,
                     directTimeoutMillis = p2pDirectTimeoutMillis,
                     keepaliveIntervalMillis = p2pKeepaliveIntervalMillis,
+                    onDirectLost = if (p2pOnly) { { close() } } else null,
                 )
             }
         } catch (t: Throwable) {
@@ -91,7 +106,9 @@ class RelayDatagramSession internal constructor(
             runCatching { controlSocket.close() }
             throw t
         }
-        controlSocket.addCloseListener { close() }
+        if (!p2pOnly) {
+            controlSocket.addCloseListener { close() }
+        }
     }
 
     /**
@@ -100,18 +117,19 @@ class RelayDatagramSession internal constructor(
      * or `0xFF`/`0xFE` (legacy relays). Starts standby keepalives and P2P signaling on success.
      */
     internal fun probe(timeoutMillis: Long = DEFAULT_PROBE_TIMEOUT_MILLIS): Boolean {
-        if (closed.get()) return false
+        val tok = token ?: return false
+        if (p2pOnly || relayAddress == null || closed.get()) return false
         val wantReflex = p2pUdp && p2pKeys != null
         val nonce = ByteArray(8).also { SecureRandom().nextBytes(it) }
         val req = if (wantReflex) {
             ByteArray(REFLEX_REQ_SIZE).also {
-                System.arraycopy(token, 0, it, 0, TOKEN_SIZE)
+                System.arraycopy(tok, 0, it, 0, TOKEN_SIZE)
                 it[TOKEN_SIZE] = FLOW_REFLEX_REQ
                 System.arraycopy(nonce, 0, it, HEADER_SIZE, nonce.size)
             }
         } else {
             ByteArray(HEADER_SIZE + nonce.size).also {
-                System.arraycopy(token, 0, it, 0, TOKEN_SIZE)
+                System.arraycopy(tok, 0, it, 0, TOKEN_SIZE)
                 it[TOKEN_SIZE] = FLOW_PROBE
                 System.arraycopy(nonce, 0, it, HEADER_SIZE, nonce.size)
             }
@@ -161,7 +179,7 @@ class RelayDatagramSession internal constructor(
                         val src = ackPkt.socketAddress as? InetSocketAddress ?: continue
                         if (src.port != candidate.port || src.address != candidate.address) continue
                         if (wantReflex) {
-                            val reflex = RelayP2pPuncher.parseReflexAck(ackBuf, ackPkt.length, token, nonce)
+                            val reflex = RelayP2pPuncher.parseReflexAck(ackBuf, ackPkt.length, tok, nonce)
                             if (reflex != null) {
                                 relayAddress = candidate
                                 startKeepalive()
@@ -171,7 +189,7 @@ class RelayDatagramSession internal constructor(
                             continue
                         }
                         if (ackPkt.length == req.size &&
-                            matchesToken(ackBuf, token) &&
+                            matchesToken(ackBuf, tok) &&
                             ackBuf[TOKEN_SIZE] == FLOW_ACK &&
                             matchesSlice(ackBuf, HEADER_SIZE, nonce)
                         ) {
@@ -189,6 +207,19 @@ class RelayDatagramSession internal constructor(
         }
     }
 
+    /** Starts P2P-only candidate exchange and hole punching without a relay UDP endpoint. */
+    internal fun startP2pOnly() {
+        if (closed.get()) return
+        startP2p(null)
+    }
+
+    /** Detaches and closes the signaling WebSocket once P2P-only direct UDP has been established. */
+    internal fun detachControlAfterP2pOnlyPunch() {
+        detachedControl.set(true)
+        controlSocket.setTextMessageListener(null)
+        runCatching { controlSocket.close() }
+    }
+
     /**
      * Briefly pumps incoming UDP punch packets right after [probe] (before [receive] starts) so
      * fast LAN/Tailscale/full-cone P2P upgrades finish before Sunshine negotiates stream bitrate.
@@ -200,10 +231,19 @@ class RelayDatagramSession internal constructor(
         val buf = ByteArray(MAX_PACKET_SIZE)
         val pkt = DatagramPacket(buf, buf.size)
         val deadline = System.nanoTime() + maxWaitMillis * 1_000_000L
+        var replyDeadline = 0L
         try {
             while (!closed.get()) {
-                if (puncher.activeDirect != null) return true
-                val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+                val now = System.nanoTime()
+                if (puncher.activeDirect != null) {
+                    if (!p2pOnly || puncher.repliedToHostPing) return true
+                    if (replyDeadline == 0L) {
+                        replyDeadline = minOf(deadline, now + 120_000_000L)
+                    }
+                    if (now >= replyDeadline) return true
+                }
+                val activeDeadline = if (replyDeadline != 0L) replyDeadline else deadline
+                val remainingMs = (activeDeadline - now) / 1_000_000L
                 if (remainingMs <= 0L) return puncher.activeDirect != null
                 udpSocket.soTimeout = remainingMs.coerceAtMost(40L).toInt().coerceAtLeast(1)
                 pkt.length = buf.size
@@ -255,8 +295,11 @@ class RelayDatagramSession internal constructor(
             System.arraycopy(keys.c2hToken, 0, buf, 0, TOKEN_SIZE)
             dest = direct.addr
         } else {
-            System.arraycopy(token, 0, buf, 0, TOKEN_SIZE)
-            dest = relayAddress
+            if (p2pOnly) return false
+            val tok = token ?: return false
+            val relayDest = relayAddress ?: return false
+            System.arraycopy(tok, 0, buf, 0, TOKEN_SIZE)
+            dest = relayDest
         }
         buf[TOKEN_SIZE] = flow
         System.arraycopy(payload, offset, buf, HEADER_SIZE, length)
@@ -298,7 +341,7 @@ class RelayDatagramSession internal constructor(
             }
             if (n < HEADER_SIZE) continue
             val isDirect = keys != null && matchesToken(rxBuf, keys.h2cToken)
-            val isRelay = !isDirect && matchesToken(rxBuf, token)
+            val isRelay = !p2pOnly && !isDirect && token != null && matchesToken(rxBuf, token)
             if (!isDirect && !isRelay) continue
             val flow = rxBuf[TOKEN_SIZE]
             if (flow != FLOW_VIDEO && flow != FLOW_CONTROL && flow != FLOW_AUDIO) continue
@@ -316,16 +359,18 @@ class RelayDatagramSession internal constructor(
     }
 
     private fun startKeepalive() {
+        val tok = token ?: return
+        if (p2pOnly || relayAddress == null) return
         val interval = keepaliveIntervalMillis
         if (interval <= 0) return
         synchronized(schedulerLock) {
             if (closed.get() || scheduler != null) return
             val keepalive = ByteArray(HEADER_SIZE).also {
-                System.arraycopy(token, 0, it, 0, TOKEN_SIZE)
+                System.arraycopy(tok, 0, it, 0, TOKEN_SIZE)
                 it[TOKEN_SIZE] = FLOW_PROBE
             }
             val p2pStandby = ByteArray(HEADER_SIZE).also {
-                System.arraycopy(token, 0, it, 0, TOKEN_SIZE)
+                System.arraycopy(tok, 0, it, 0, TOKEN_SIZE)
                 it[TOKEN_SIZE] = FLOW_P2P_KEEPALIVE
             }
             val exec = Executors.newSingleThreadScheduledExecutor(ThreadFactory { runnable ->
@@ -333,18 +378,21 @@ class RelayDatagramSession internal constructor(
             })
             scheduler = exec
             exec.scheduleAtFixedRate({
-                if (!closed.get()) {
-                    runCatching { udpSocket.send(DatagramPacket(keepalive, keepalive.size, relayAddress)) }
+                val dest = relayAddress
+                if (!closed.get() && dest != null) {
+                    runCatching { udpSocket.send(DatagramPacket(keepalive, keepalive.size, dest)) }
                     if (p2pPuncher?.hasRecentDirectActivity(30_000L) == true) {
-                        runCatching { udpSocket.send(DatagramPacket(p2pStandby, p2pStandby.size, relayAddress)) }
+                        runCatching { udpSocket.send(DatagramPacket(p2pStandby, p2pStandby.size, dest)) }
                     }
                 }
             }, interval, interval, TimeUnit.MILLISECONDS)
         }
     }
 
-    private fun sameRelaySource(src: InetSocketAddress): Boolean =
-        src.port == relayAddress.port && src.address == relayAddress.address
+    private fun sameRelaySource(src: InetSocketAddress): Boolean {
+        val dest = relayAddress ?: return false
+        return src.port == dest.port && src.address == dest.address
+    }
 
     private fun matchesToken(packet: ByteArray, expected: ByteArray): Boolean {
         for (i in 0 until TOKEN_SIZE) {
@@ -362,17 +410,42 @@ class RelayDatagramSession internal constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        val directPeer = p2pPuncher?.activeDirect?.addr ?: p2pPuncher?.lastActiveDirectAddr
+        val keys = p2pKeys
         controlSocket.setTextMessageListener(null)
         p2pPuncher?.close()
         synchronized(schedulerLock) {
             scheduler?.shutdownNow()
             scheduler = null
         }
-        runCatching { udpSocket.close() }
-        runCatching { controlSocket.close() }
+        if (!detachedControl.get()) {
+            runCatching { controlSocket.close() }
+        }
+        if (p2pOnly && directPeer != null && keys != null) {
+            val closePkt = ByteArray(HEADER_SIZE).also {
+                System.arraycopy(keys.c2hToken, 0, it, 0, TOKEN_SIZE)
+                it[TOKEN_SIZE] = FLOW_P2P_CLOSE
+            }
+            // Dispatch off the caller thread: UI/ViewModel teardown may invoke close() on Dispatchers.Main,
+            // where DatagramSocket.send() would throw NetworkOnMainThreadException under Android StrictMode.
+            CLOSE_EXECUTOR.execute {
+                try {
+                    repeat(3) {
+                        runCatching { udpSocket.send(DatagramPacket(closePkt, closePkt.size, directPeer)) }
+                    }
+                } finally {
+                    runCatching { udpSocket.close() }
+                }
+            }
+        } else {
+            runCatching { udpSocket.close() }
+        }
     }
 
     companion object {
+        private val CLOSE_EXECUTOR = Executors.newSingleThreadExecutor(ThreadFactory { runnable ->
+            Thread(runnable, "RelayDgramClose").apply { isDaemon = true }
+        })
         const val TOKEN_SIZE = 16
         const val HEADER_SIZE = 17
         const val MAX_PACKET_SIZE = 2048
@@ -382,6 +455,7 @@ class RelayDatagramSession internal constructor(
         const val FLOW_VIDEO: Byte = 0x01
         const val FLOW_CONTROL: Byte = 0x02
         const val FLOW_AUDIO: Byte = 0x03
+        const val FLOW_P2P_CLOSE: Byte = 0xFA.toByte()
         const val FLOW_P2P_KEEPALIVE: Byte = 0xFB.toByte()
         const val FLOW_REFLEX_ACK: Byte = 0xFC.toByte()
         const val FLOW_REFLEX_REQ: Byte = 0xFD.toByte()
@@ -391,6 +465,9 @@ class RelayDatagramSession internal constructor(
         const val KEEPALIVE_INTERVAL_MILLIS = 15_000L
         const val DEFAULT_PROBE_TIMEOUT_MILLIS = 2_500L
         const val DEFAULT_INITIAL_PUNCH_WAIT_MILLIS = 900L
+        const val P2P_ONLY_PUNCH_WAIT_MILLIS = 3_500L
+        const val P2P_ONLY_DIRECT_TIMEOUT_MILLIS = 12_000L
+        const val P2P_ONLY_KEEPALIVE_INTERVAL_MILLIS = 3_000L
         private const val PROBE_RETRY_MILLIS = 250L
         private const val SOCKET_BUFFER_BYTES = 1 shl 20
     }

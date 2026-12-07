@@ -27,16 +27,21 @@ const (
 	dgramFlowVideo        byte = 0x01
 	dgramFlowCtrl         byte = 0x02
 	dgramFlowAudio        byte = 0x03
+	dgramFlowP2pClose     byte = 0xFA
 	dgramFlowP2pKeepalive byte = 0xFB
 	dgramFlowReflexAck    byte = 0xFC
 	dgramFlowReflexReq    byte = 0xFD
 	dgramFlowAck          byte = 0xFE
 	dgramFlowProbe        byte = 0xFF
 
-	dgramKeepaliveInterval = 15 * time.Second
-	dgramProbeTimeout      = 2500 * time.Millisecond
-	dgramProbeRetry        = 250 * time.Millisecond
-	dgramSocketBufBytes    = 4 << 20
+	dgramKeepaliveInterval  = 15 * time.Second
+	dgramProbeTimeout       = 2500 * time.Millisecond
+	dgramProbeRetry         = 250 * time.Millisecond
+	dgramSocketBufBytes     = 4 << 20
+	p2pOnlyDirectTimeout    = 12 * time.Second
+	p2pOnlyKeepalive        = 3 * time.Second
+	p2pOnlyInitPunchTimeout = 12 * time.Second
+	p2pOnlyWsCloseGrace     = 4500 * time.Millisecond
 )
 
 type udpEndpoint struct {
@@ -255,17 +260,33 @@ func (c *connector) sessionDatagram(
 	p2pUdp bool,
 	p2pSessionKeys *p2pKeys,
 ) {
-	if udpInfo == nil || udpInfo.Port <= 0 || udpInfo.Port > 65535 {
-		closeWith(closeError, "internal")
-		return
-	}
-	tokenRaw, err := b64u.DecodeString(udpInfo.Token)
-	if err != nil || len(tokenRaw) != dgramTokenSize {
-		closeWith(closeError, "internal")
-		return
-	}
+	p2pOnly := udpInfo == nil
 	var hostToken [dgramTokenSize]byte
-	copy(hostToken[:], tokenRaw)
+	if p2pOnly {
+		if p2pSessionKeys == nil {
+			closeWith(closeError, "p2p_unsupported")
+			return
+		}
+		select {
+		case c.p2pDgrams <- struct{}{}:
+			defer func() { <-c.p2pDgrams }()
+		default:
+			c.log.printf("session %s: too many P2P datagram sessions (%d), refusing", short, cap(c.p2pDgrams))
+			closeWith(closeError, "busy")
+			return
+		}
+	} else {
+		if udpInfo.Port <= 0 || udpInfo.Port > 65535 {
+			closeWith(closeError, "internal")
+			return
+		}
+		tokenRaw, err := b64u.DecodeString(udpInfo.Token)
+		if err != nil || len(tokenRaw) != dgramTokenSize {
+			closeWith(closeError, "internal")
+			return
+		}
+		copy(hostToken[:], tokenRaw)
+	}
 
 	targets, err := resolveSunshineFlowTargets(c.env.sunshineUDPTargets)
 	if err != nil {
@@ -284,17 +305,6 @@ func (c *connector) sessionDatagram(
 		}
 	}()
 
-	host := strings.TrimSpace(udpInfo.Host)
-	if host == "" {
-		host = client.hostname()
-	}
-	probeTargets := resolveRelayUDPTargets(ctx, host, udpInfo.Port)
-	if len(probeTargets) == 0 {
-		c.log.printf("session %s: cannot resolve relay UDP address %s:%d", short, host, udpInfo.Port)
-		closeWith(closeError, "internal")
-		return
-	}
-
 	relayConn, err := openRelayUDPSocket()
 	if err != nil {
 		c.log.printf("session %s: cannot open relay UDP socket: %v", short, err)
@@ -304,32 +314,45 @@ func (c *connector) sessionDatagram(
 	defer relayConn.Close()
 	tuneUDPSocket(relayConn)
 
-	probeTimeout := dgramProbeTimeout
-	if c.timing.handshake > 0 && c.timing.handshake < probeTimeout {
-		probeTimeout = c.timing.handshake
-	}
-	perFamilyTimeout := probeTimeout
-	if len(probeTargets) > 1 && perFamilyTimeout > 1500*time.Millisecond {
-		perFamilyTimeout = 1500 * time.Millisecond
-	}
-	wantReflex := p2pUdp && p2pSessionKeys != nil
 	var relayAddrPort netip.AddrPort
 	var srflx *netip.AddrPort
-	var probeErr error
-	for _, targetAP := range probeTargets {
-		obs, perr := probeRelayUDP(ctx, relayConn, targetAP, hostToken, perFamilyTimeout, wantReflex)
-		if perr == nil {
-			relayAddrPort = targetAP
-			srflx = obs
-			probeErr = nil
-			break
+	if !p2pOnly {
+		host := strings.TrimSpace(udpInfo.Host)
+		if host == "" {
+			host = client.hostname()
 		}
-		probeErr = perr
-	}
-	if probeErr != nil || !relayAddrPort.IsValid() {
-		c.log.printf("session %s: relay UDP unreachable (%s:%d): %v", short, host, udpInfo.Port, probeErr)
-		closeWith(closeError, "udp_unreachable")
-		return
+		probeTargets := resolveRelayUDPTargets(ctx, host, udpInfo.Port)
+		if len(probeTargets) == 0 {
+			c.log.printf("session %s: cannot resolve relay UDP address %s:%d", short, host, udpInfo.Port)
+			closeWith(closeError, "internal")
+			return
+		}
+
+		probeTimeout := dgramProbeTimeout
+		if c.timing.handshake > 0 && c.timing.handshake < probeTimeout {
+			probeTimeout = c.timing.handshake
+		}
+		perFamilyTimeout := probeTimeout
+		if len(probeTargets) > 1 && perFamilyTimeout > 1500*time.Millisecond {
+			perFamilyTimeout = 1500 * time.Millisecond
+		}
+		wantReflex := p2pUdp && p2pSessionKeys != nil
+		var probeErr error
+		for _, targetAP := range probeTargets {
+			obs, perr := probeRelayUDP(ctx, relayConn, targetAP, hostToken, perFamilyTimeout, wantReflex)
+			if perr == nil {
+				relayAddrPort = targetAP
+				srflx = obs
+				probeErr = nil
+				break
+			}
+			probeErr = perr
+		}
+		if probeErr != nil || !relayAddrPort.IsValid() {
+			c.log.printf("session %s: relay UDP unreachable (%s:%d): %v", short, host, udpInfo.Port, probeErr)
+			closeWith(closeError, "udp_unreachable")
+			return
+		}
 	}
 
 	okMsg, _ := jsonMarshalOk()
@@ -344,7 +367,15 @@ func (c *connector) sessionDatagram(
 	var p2pMgr *p2pManager
 	if p2pSessionKeys != nil {
 		allowLoopback := relayAddrPort.Addr().IsLoopback()
+		if p2pOnly {
+			allowLoopback = isLoopbackHostname(client.hostname())
+		}
 		p2pMgr = newP2pManager(p2pSessionKeys, relayConn, relayAddrPort, allowLoopback, c.log, short)
+		if p2pOnly {
+			p2pMgr.p2pOnly = true
+			p2pMgr.directTimeout = p2pOnlyDirectTimeout
+			p2pMgr.keepalive = p2pOnlyKeepalive
+		}
 		localPort := 0
 		if la, ok := relayConn.LocalAddr().(*net.UDPAddr); ok {
 			localPort = la.Port
@@ -363,7 +394,7 @@ func (c *connector) sessionDatagram(
 		}
 	}
 
-	c.log.printf("session %s ch=media-dgram device=%s up in %s", short, deviceID[:6], time.Since(start).Round(time.Millisecond))
+	c.log.printf("session %s ch=media-dgram p2pOnly=%v device=%s up in %s", short, p2pOnly, deviceID[:6], time.Since(start).Round(time.Millisecond))
 	up, down := c.forwardDatagram(ctx, ws, wmu, relayConn, relayAddrPort, hostToken, flows, p, p2pMgr)
 	c.log.printf("session %s closed after %s: %d B to peer, %d B from peer", short, time.Since(start).Round(time.Second), up, down)
 }
@@ -386,8 +417,21 @@ func (c *connector) forwardDatagram(
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	p2pOnly := !relayAddrPort.IsValid()
+
 	var toRelay, fromRelay atomic.Int64
 	var once sync.Once
+	var wsCloseOnce sync.Once
+	wsClosed := make(chan struct{})
+	closeWS := func(code int, text string) {
+		wsCloseOnce.Do(func() {
+			close(wsClosed)
+			wmu.Lock()
+			_ = ws.WriteClose(code, text, time.Now().Add(time.Second))
+			wmu.Unlock()
+			_ = ws.Close()
+		})
+	}
 	var closeCode = closeNormal
 	var closeText = "eof"
 	finish := func(code int, text string) {
@@ -410,6 +454,44 @@ func (c *connector) forwardDatagram(
 		if int(id) < len(flowByID) {
 			flowByID[id] = f
 		}
+	}
+
+	if p2pOnly && p2pMgr != nil {
+		p2pMgr.onDirectActive = func() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				deadline := time.NewTimer(200 * time.Millisecond)
+				defer deadline.Stop()
+				tick := time.NewTicker(20 * time.Millisecond)
+				defer tick.Stop()
+				for !p2pMgr.repliedToClientPing.Load() {
+					select {
+					case <-ctx.Done():
+						return
+					case <-deadline.C:
+						closeWS(closeNormal, "p2p_active")
+						return
+					case <-tick.C:
+					}
+				}
+				closeWS(closeNormal, "p2p_active")
+			}()
+		}
+		p2pMgr.onDirectLost = func() { finish(closeNormal, "p2p_lost") }
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			timer := time.NewTimer(p2pOnlyInitPunchTimeout)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+			case <-timer.C:
+				if !p2pMgr.everActive.Load() {
+					finish(closeNormal, "p2p_timeout")
+				}
+			}
+		}()
 	}
 
 	if p2pMgr != nil {
@@ -437,6 +519,24 @@ func (c *connector) forwardDatagram(
 			_ = ws.SetReadDeadline(time.Now().Add(c.timing.readIdle))
 			kind, data, err := ws.ReadMessage()
 			if err != nil {
+				if p2pOnly && p2pMgr != nil {
+					if p2pMgr.everActive.Load() {
+						return
+					}
+					if p2pMgr.hasRemoteCands.Load() {
+						grace := time.NewTimer(p2pOnlyWsCloseGrace)
+						select {
+						case <-ctx.Done():
+							grace.Stop()
+							return
+						case <-grace.C:
+							if !p2pMgr.everActive.Load() {
+								finish(closeNormal, "peer_closed")
+							}
+							return
+						}
+					}
+				}
 				finish(closeNormal, "peer_closed")
 				return
 			}
@@ -469,12 +569,17 @@ func (c *connector) forwardDatagram(
 			select {
 			case <-ctx.Done():
 				return
+			case <-wsClosed:
+				return
 			case <-t.C:
 				wmu.Lock()
 				_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
 				err := ws.WriteMessage(websocket.TextMessage, []byte("ping"))
 				wmu.Unlock()
 				if err != nil {
+					if p2pOnly && p2pMgr != nil && (p2pMgr.everActive.Load() || p2pMgr.hasRemoteCands.Load()) {
+						return
+					}
 					finish(closeNormal, "peer_closed")
 					return
 				}
@@ -483,33 +588,35 @@ func (c *connector) forwardDatagram(
 	}()
 
 	// UDP NAT keepalive (PROTOCOL §5.5 & §5.6): empty 0xFF every 15s, plus 0xFB while P2P direct is active.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		var ka [dgramHeaderSize]byte
-		copy(ka[:dgramTokenSize], hostToken[:])
-		ka[dgramTokenSize] = dgramFlowProbe
-		var p2pKa [dgramHeaderSize]byte
-		copy(p2pKa[:dgramTokenSize], hostToken[:])
-		p2pKa[dgramTokenSize] = dgramFlowP2pKeepalive
-		t := time.NewTicker(dgramKeepaliveInterval)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				if _, err := relayConn.WriteToUDPAddrPort(ka[:], relayAddrPort); err != nil && errors.Is(err, net.ErrClosed) {
+	if !p2pOnly {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var ka [dgramHeaderSize]byte
+			copy(ka[:dgramTokenSize], hostToken[:])
+			ka[dgramTokenSize] = dgramFlowProbe
+			var p2pKa [dgramHeaderSize]byte
+			copy(p2pKa[:dgramTokenSize], hostToken[:])
+			p2pKa[dgramTokenSize] = dgramFlowP2pKeepalive
+			t := time.NewTicker(dgramKeepaliveInterval)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
 					return
-				}
-				if p2pMgr != nil && p2pMgr.hasRecentDirectActivity(30*time.Second) {
-					if _, err := relayConn.WriteToUDPAddrPort(p2pKa[:], relayAddrPort); err != nil && errors.Is(err, net.ErrClosed) {
+				case <-t.C:
+					if _, err := relayConn.WriteToUDPAddrPort(ka[:], relayAddrPort); err != nil && errors.Is(err, net.ErrClosed) {
 						return
+					}
+					if p2pMgr != nil && p2pMgr.hasRecentDirectActivity(30*time.Second) {
+						if _, err := relayConn.WriteToUDPAddrPort(p2pKa[:], relayAddrPort); err != nil && errors.Is(err, net.ErrClosed) {
+							return
+						}
 					}
 				}
 			}
-		}
-	}()
+		}()
+	}
 
 	// remote UDP (relay OR P2P direct) -> local Sunshine UDP ports.
 	wg.Add(1)
@@ -531,7 +638,7 @@ func (c *connector) forwardDatagram(
 				finish(closeNormal, "peer_closed")
 				return
 			}
-			src = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
+			src = netip.AddrPortFrom(src.Addr().Unmap().WithZone(""), src.Port())
 			if p2pMgr != nil && n == p2pPunchSize && bytes.Equal(buf[:4], p2pPunchMagic[:]) {
 				p2pMgr.handlePunchPacket(buf[:n], src)
 				continue
@@ -541,7 +648,15 @@ func (c *connector) forwardDatagram(
 			}
 			tok := *(*[dgramTokenSize]byte)(buf[:dgramTokenSize])
 			isDirect := p2pMgr != nil && tok == p2pMgr.keys.c2hToken
-			if !isDirect && tok != hostToken {
+			if p2pOnly {
+				if !isDirect {
+					continue
+				}
+				if buf[dgramTokenSize] == dgramFlowP2pClose && n == dgramHeaderSize {
+					finish(closeNormal, "peer_closed")
+					return
+				}
+			} else if !isDirect && tok != hostToken {
 				continue
 			}
 			flow := buf[dgramTokenSize]
@@ -609,6 +724,9 @@ func (c *connector) forwardDatagram(
 						continue
 					}
 				}
+				if p2pOnly {
+					continue
+				}
 				if f.flow == dgramFlowVideo && !bkt.tryTake(total) {
 					continue
 				}
@@ -621,8 +739,7 @@ func (c *connector) forwardDatagram(
 	}
 
 	wg.Wait()
-	_ = ws.WriteClose(closeCode, closeText, time.Now().Add(time.Second))
-	_ = ws.Close()
+	closeWS(closeCode, closeText)
 	return toRelay.Load(), fromRelay.Load()
 }
 

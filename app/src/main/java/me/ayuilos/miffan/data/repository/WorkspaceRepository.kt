@@ -468,11 +468,19 @@ class WorkspaceRepository(
      * traffic itself. Throws [me.rerere.workspace.relay.RelayException] `media_disabled` when the
      * relay offers no screen channel.
      */
-    suspend fun openRelayMediaSession(hostId: String, control: RemoteWorkspaceSession): RemoteWorkspaceSession? {
+    suspend fun openRelayMediaSession(
+        hostId: String,
+        control: RemoteWorkspaceSession,
+        allowP2pWait: Boolean = true,
+    ): RemoteWorkspaceSession? {
         val route = control.route as? RemoteRoute.Relay ?: return null
         val host = hostDao.getById(hostId) ?: return null
         val relay = host.relay?.takeIf { it.hostId == route.hostId } ?: return null
-        val live = ensureHostP2pTunnel(hostId, relay, route.socket.ready, waitMillis = 1_500L)
+        val live = if (allowP2pWait) {
+            ensureHostP2pTunnel(hostId, relay, route.socket.ready, waitMillis = 2_500L)
+        } else {
+            relayAccess?.let { p2pPool?.liveEntry(hostId, it.network.current()) }
+        }
         if (live != null) {
             try {
                 return openThroughP2pQuic(relay, host.config(), live.tunnel, live.ready, sameHostAs = control)
@@ -514,14 +522,15 @@ class WorkspaceRepository(
         }
     }
 
-    /** True when [control] is backed by a relay whose `media` policy and `dgram = "udp"` are enabled. */
+    /** True when [control] is backed by a relay supporting UDP datagram streaming (relayed or P2P-only). */
     fun relaySupportsDatagram(control: RemoteWorkspaceSession): Boolean {
         val ready = when (val route = control.route) {
             is RemoteRoute.Relay -> route.socket.ready
             is RemoteRoute.P2pQuic -> route.ready
             RemoteRoute.Direct -> return false
         }
-        return ready.policy.media.allowed && ready.capabilities?.dgram == "udp"
+        val caps = ready.capabilities ?: return false
+        return if (caps.dgram == "udp") ready.policy.media.allowed else caps.p2pDgram
     }
 
     /** Opens a `ch=media-dgram` session alongside [control] for relayed/P2P Sunshine UDP streaming. */
@@ -531,8 +540,11 @@ class WorkspaceRepository(
             is RemoteRoute.P2pQuic -> route.hostId to route.ready
             RemoteRoute.Direct -> return null
         }
-        if (!ready.policy.media.allowed) throw RelayException("media_disabled")
-        if (ready.capabilities?.dgram != "udp") throw RelayException("dgram_disabled")
+        val caps = ready.capabilities
+        val udpRelay = caps?.dgram == "udp"
+        val p2pOnlyDgram = caps?.p2pDgram == true
+        if (!udpRelay && !p2pOnlyDgram) throw RelayException("dgram_disabled")
+        if (udpRelay && !ready.policy.media.allowed) throw RelayException("media_disabled")
         val host = hostDao.getById(hostId) ?: return null
         val relay = host.relay?.takeIf { it.hostId == relayHostId } ?: return null
         val access = requireNotNull(relayAccess)
@@ -555,8 +567,10 @@ class WorkspaceRepository(
             withContext(NonCancellable + Dispatchers.IO) { session.close() }
             throw error
         }
-        session.controlSocket.addCloseListener { closed ->
-            closed.closedByRelay?.let { access.recordClose(hostId, it) }
+        if (!session.p2pOnly) {
+            session.controlSocket.addCloseListener { closed ->
+                closed.closedByRelay?.let { access.recordClose(hostId, it) }
+            }
         }
         access.record(hostId, session.ready)
         return session
@@ -585,7 +599,9 @@ class WorkspaceRepository(
             val ping = withContext(Dispatchers.IO) { List(3) { socket.ping() }.filterNotNull().sorted() }
             val caps = socket.ready.capabilities
             val access = relayAccess
-            val dgramStatus = if (!socket.ready.policy.media.allowed || caps?.dgram != "udp" || access == null) {
+            val canProbeDgram = access != null &&
+                ((caps?.dgram == "udp" && socket.ready.policy.media.allowed) || caps?.p2pDgram == true)
+            val dgramStatus = if (!canProbeDgram) {
                 RelayDgramStatus.UNSUPPORTED
             } else {
                 try {
@@ -599,6 +615,7 @@ class WorkspaceRepository(
                             networkKey,
                             timeoutMillis = 5_000,
                             probeTimeoutMillis = 2_000,
+                            p2pOnlyWaitMillis = 2_000,
                         ).close()
                     }
                     RelayDgramStatus.AVAILABLE
@@ -609,7 +626,13 @@ class WorkspaceRepository(
                         .filterIsInstance<RelayException>().firstOrNull()?.reason
                     when (reason) {
                         "dgram_unsupported" -> RelayDgramStatus.CONNECTOR_OUTDATED
-                        "dgram_disabled", "media_disabled" -> RelayDgramStatus.UNSUPPORTED
+                        "dgram_disabled" -> if (caps.p2pDgram) {
+                            RelayDgramStatus.CONNECTOR_OUTDATED
+                        } else {
+                            RelayDgramStatus.UNSUPPORTED
+                        }
+                        "media_disabled" -> RelayDgramStatus.UNSUPPORTED
+                        "p2p_unreachable" -> RelayDgramStatus.UDP_BLOCKED
                         else -> RelayDgramStatus.UDP_BLOCKED
                     }
                 }

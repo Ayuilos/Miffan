@@ -2352,6 +2352,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="workspace_screen_stream_reason_local_network">Miffan 没有访问局域网的权限</string>
   <string name="workspace_screen_stream_reason_other">连接失败</string>
   <string name="workspace_screen_stream_reason_relay">当前经中转连接，中转暂时还不能传高性能画面</string>
+  <string name="workspace_screen_stream_reason_p2p_no_stream">当前已走 P2P 直连，但该中转节点或电脑端中转客户端暂不支持 P2P 高性能串流</string>
   <string name="workspace_screen_relay_stream_only">在外时伙伴仍然可以操作这台电脑，但它的画面暂时只能在同一个网络里看。</string>
   <string name="workspace_screen_relay_media_disabled">这个中转不提供看画面。伙伴仍然可以操作电脑；想看画面，可以连回同一个网络，或者用自己的中转。</string>
   <string name="workspace_screen_relay_quota">这台电脑在中转上的看画面额度暂时用完了。伙伴仍然可以操作电脑。</string>

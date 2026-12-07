@@ -188,7 +188,7 @@ export function capabilitiesObject(stream = true, dgram?: DgramCapability) {
           ...(dgram.host ? { udpHost: dgram.host } : {}),
           p2p: "udp" as const,
         }
-      : { dgram: "none" as const, p2p: "signal" as const }),
+      : { dgram: "none" as const, p2p: "signal" as const, p2pDgram: true }),
     ...(stream ? { stream: true } : {}),
   };
 }

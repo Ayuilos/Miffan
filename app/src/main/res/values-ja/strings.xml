@@ -4031,6 +4031,7 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="im_thread_status_connecting">接続中…</string>
   <string name="im_thread_status_connecting_slow">接続が遅い…</string>
   <string name="workspace_screen_stream_reason_relay">中継経由で接続しているため、高性能の画面はまだ送れません</string>
+  <string name="workspace_screen_stream_reason_p2p_no_stream">P2P 直接接続中ですが、この中継サーバーまたは PC クライアントは P2P 高性能ストリーミングにまだ対応していません</string>
   <string name="workspace_screen_relay_stream_only">外出先からでも、パートナーはこのパソコンを使えます。ただし当面は同じネットワーク内でのみ画面を表示できます。</string>
   <string name="workspace_screen_relay_media_disabled">この中継では画面の表示はできません。パートナーはパソコンを使えます。画面を見るには同じネットワークから接続するか、自分の中継を使ってください。</string>
   <string name="workspace_screen_relay_quota">このパソコンの中継での画面表示の時間を使い切りました。パートナーはパソコンを使えます。</string>

@@ -174,7 +174,7 @@ fun RelayDiagnosticsPage(hostId: String) {
                                 color = MaterialTheme.colorScheme.primary)
                         }
                     }
-                    val dgramStatus = probe?.dgramStatus ?: if (media && ready?.capabilities?.dgram == "udp") {
+                    val dgramStatus = probe?.dgramStatus ?: if ((media && ready?.capabilities?.dgram == "udp") || ready?.capabilities?.p2pDgram == true) {
                         RelayDgramStatus.AVAILABLE
                     } else {
                         RelayDgramStatus.UNSUPPORTED
@@ -202,7 +202,7 @@ fun RelayDiagnosticsPage(hostId: String) {
                         appendLine("entry=${check.edgeMillis}ms ${check.edgeRegion.orEmpty()}")
                         probe?.let {
                             appendLine("open=${it.openMillis}ms (relay ${it.relayOpenMillis}ms) answer=${it.commandMillis}ms warm=${it.warmCommandMillis}ms ping=${it.relayPingMillis}ms")
-                            appendLine("media=${it.policy.media.allowed} ${it.policy.media.kbps}kbps today=${it.usage.dayActiveMin}min dgram=${it.capabilities?.dgram ?: "none"}(${it.dgramStatus})")
+                            appendLine("media=${it.policy.media.allowed} ${it.policy.media.kbps}kbps today=${it.usage.dayActiveMin}min dgram=${it.capabilities?.dgram ?: "none"} p2pDgram=${it.capabilities?.p2pDgram == true}(${it.dgramStatus})")
                         }
                         check.failure?.let { appendLine("failure=$it") }
                     }

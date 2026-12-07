@@ -292,9 +292,10 @@ private class P2pQuicStreamSocket(
 
 private val P2P_QUIC_BURST_DELAYS_MS = longArrayOf(0L, 150L, 350L, 700L, 1200L, 2000L, 3500L, 5000L)
 
-private fun isLoopbackHostName(host: String): Boolean {
+internal fun isLoopbackHostName(host: String): Boolean {
     val clean = host.trim().removePrefix("[").removeSuffix("]")
     if (clean.equals("localhost", ignoreCase = true) || clean == "10.0.2.2") return true
+    if (!RelayP2pPuncher.isNumericIpLiteral(clean)) return false
     return runCatching { InetAddress.getByName(clean).isLoopbackAddress }.getOrDefault(false)
 }
 

@@ -65,6 +65,7 @@ relay 的基础地址记作 `BASE`（例如 `https://relay.miffan.ayuilos.me`）
 - `impl`：`"worker"`（Cloudflare）或 `"bun"`（VPS）。
 - `capabilities.dgram`：`"none"`（未开启数据报转发）或 `"udp"`（提供 §5.5 原生 UDP 数据报转发）。当为 `"udp"` 时，还包含 `"udpPort"`（`uint16`，服务端监听的 UDP 端口）以及可选 `"udpHost"`（字符串，未提供时取中转 URL 主机名）。
 - `capabilities.p2p`：可选字符串；当服务端提供原生 UDP 数据报转发（`dgram == "udp"`）且支持 §5.6 / §5.7 P2P 信令与一方 UDP 反射地址探测时，为 `"udp"`；当服务端无 UDP 转发（例如 Cloudflare Workers 或未开启 UDP 的 Bun）但支持 `ch=p2p` 候选与动态直连信令时，为 `"signal"`。旧版中转不含此字段；未宣告 `capabilities.p2p` 时，两端不得发送 `ok` 之后的文本帧。
+- `capabilities.p2pDgram`：可选布尔值；当服务端无 UDP 转发（`dgram == "none"`）但允许支持 `"p2pDgram": true` 的 connector 在 `ch=media-dgram` 上执行纯 P2P 直连信令（不分配中转 `udp` 令牌、禁止二进制帧、30 秒硬生命周期，见 §5.6）时，为 `true`。
 - `capabilities.stream`：可选布尔值；为 `true` 时表示服务端支持 §3.3 的 HTTP 双向流传输（主要用于 HTTP/3 over QUIC / UDP，无需 WebSocket `Upgrade`）。
 - `edges`：入口 IP 候选（IPv4 或 IPv6 文本），可为空。客户端按 §8 使用。
 
@@ -103,7 +104,7 @@ connector                          relay
    │ WS GET /v1/host?pub=<b64u hostPub>[&hint=<locationHint>]
    │ ───────────────────────────────▶
    │ ◀── {"t":"challenge","nonce":"<b64u>"}
-   │ ── {"t":"auth","sig":"<b64u>"[,"dgram":true][,"p2p":true]} ──▶
+   │ ── {"t":"auth","sig":"<b64u>"[,"dgram":true][,"p2p":true][,"p2pDgram":true]} ──▶
    │ ◀── {"t":"hello", …}            （或关闭 4401）
    │ ◀── {"t":"open", …}             （每个新会话一条）
    │ ── "ping"（每 30 秒）──▶  ◀── "pong"
@@ -111,7 +112,7 @@ connector                          relay
 
 - `pub`：`b64u(hostPub)`。relay 由它计算 `hostId`。
 - `hint`：可选，只在该 `hostId` 的状态第一次创建时有意义（Cloudflare Durable Object 的 `locationHint`；Bun 实现忽略）。
-- `签名`：`sig = Ed25519(hostKey, UTF8("miffan-relay/v1 host\n" + host + "\n" + nonce))`，其中 `host` 是请求的 `Host` 头的值（小写），`nonce` 是 challenge 中的 b64u 文本原样。支持 `ch=media-dgram` 的 connector 在 `auth` 中附带 `"dgram": true`，支持 §5.6 P2P 的 connector 可附带 `"p2p": true`。
+- `签名`：`sig = Ed25519(hostKey, UTF8("miffan-relay/v1 host\n" + host + "\n" + nonce))`，其中 `host` 是请求的 `Host` 头的值（小写），`nonce` 是 challenge 中的 b64u 文本原样。支持 `ch=media-dgram` 的 connector 在 `auth` 中附带 `"dgram": true`，支持 §5.6 P2P 的 connector 可附带 `"p2p": true`，支持无 UDP 中转纯 P2P `ch=media-dgram` 信令的 connector 可附带 `"p2pDgram": true`。
 - relay 必须在 10 秒内收到正确签名，否则关闭 4401。
 - 同一 `hostId` 只保留一条控制连接：新连接**验签通过后**，旧连接以 4000 `replaced` 关闭。
 - 首次出现的 `hostId` 受按来源 IP 的注册频率限制（策略 `access.registrationsPerIpPerDay`）：升级前检查，超出返回 429 `too_many_registrations`；只有**验签通过**后才计数并为它建立状态，未通过验签的连接不留下任何记录。IPv6 地址按 /64 前缀计数，IPv4 映射地址按其 IPv4 地址计数。
@@ -140,7 +141,7 @@ connector                          relay
 }
 ```
 
-仅当 `ch` 为 `"media-dgram"` 时携带 `udp` 对象（`host` 可选）。收到 `open` 后，connector 必须在 10 秒内打开会话数据连接（§5.1），否则 relay 以 4408 `host_timeout` 关闭 App 一侧。
+仅当 `ch` 为 `"media-dgram"`（且中转开启 `dgram == "udp"`）或 `ch` 为 `"p2p"`（且中转开启 `dgram == "udp"`）时携带 `udp` 对象（`host` 可选）；非 UDP 中转的纯 P2P `ch=media-dgram` / `ch=p2p` 不含 `udp`。收到 `open` 后，connector 必须在 10 秒内打开会话数据连接（§5.1），否则 relay 以 4408 `host_timeout` 关闭 App 一侧。
 
 relay 还可能发送：
 
@@ -184,8 +185,8 @@ App                         relay                         connector
 ```
 
 - `capabilities`：与 `hello` 相同的能力对象（可选；旧版中转可省略，新客户端可据此立即感知新开启的 UDP 能力）。
-- `udp`：仅当 `ch` 为 `"media-dgram"` 时提供（`host` 可选；未提供时使用中转 URL 的主机名）。
-- `ch` 为 `"media-dgram"` 时，§5.2 的端到端握手仍在控制连接（WS / HTTP 流）上完成，`auth` 签名中的 `ch` 字段即为 `"media-dgram"`；但之后的音视频与输入控制数据不再走 WS 二进制帧，而是通过 §5.5 的原生 UDP 数据报通道转发，控制连接仅用于端到端握手、`ping`/`pong` 保活与关闭通知。
+- `udp`：仅当服务端开启原生 UDP 转发（`dgram == "udp"`）且 `ch` 为 `"media-dgram"` 或 `"p2p"` 时提供（`host` 可选；未提供时使用中转 URL 的主机名）；纯 P2P 模式（`dgram == "none"` 且 `p2pDgram == true`）省略该字段。
+- `ch` 为 `"media-dgram"` 时，§5.2 的端到端握手仍在控制连接（WS / HTTP 流）上完成，`auth` 签名中的 `ch` 字段即为 `"media-dgram"`；但之后的音视频与输入控制数据不再走 WS 二进制帧，而是通过 §5.5 的原生 UDP 数据报通道或 §5.6 的纯 P2P 直连 UDP 通道传输。在带中转 UDP 模式下控制连接保持用于保活与关闭通知；在纯 P2P 模式下，双方打通直连后即关闭中转信令连接，释放 `sessionsPerHost` 名额。
 
 `ready` 之后，relay **原样转发**两侧的文本帧和二进制帧，唯一例外是文本 `ping`：由 relay 直接回复 `pong`，不转发。
 
@@ -262,6 +263,7 @@ App                         relay                         connector
 | `0x01` | Sunshine 视频 RTP / FEC 数据与回包 | `127.0.0.1:47998` |
 | `0x02` | Sunshine ENet 控制 / 键鼠输入 | `127.0.0.1:47999` |
 | `0x03` | Sunshine 音频 RTP / ping | `127.0.0.1:48000` |
+| `0xFA` | 纯 P2P 数据报主动关闭通知（总长固定 17 字节：仅 16B `c2hToken` + `0xFA`，由 App 在直连关闭时发给主机，连续发送最多 3 次）；主机收到后立即释放本机 Sunshine UDP 流 | 仅直连 |
 | `0xFB` | P2P 备用中转保活（总长固定 17 字节：仅 16B 令牌 + `0xFB`，由客户端/主机发给 relay）；刷新发送方 NAT 映射并重置会话 `idleTimeoutS`（不计媒体字节、活跃分钟或消息数，且不产生任何回复字节） | 不转发 |
 | `0xFC` | 反射地址回显（由 relay 发回发送端，严格零放大 `respLen < reqLen`：`[0..15]` 令牌、`[16]` `0xFC`、`[17..24]` 回显 8B nonce、`[25]` 地址族 `4`/`6`、`[26..27]` 观测端口 `uint16 BE`、`[28..31]` 4B IPv4 总长 32B 或 `[28..43]` 16B IPv6 总长 44B；IPv4 映射 IPv6 `::ffff:a.b.c.d` 必须解包为 `family=4`） | 不转发 |
 | `0xFD` | 反射地址探测（总长 `48..64` 字节：`[0..15]` 令牌、`[16]` `0xFD`、`[17..24]` 8B 随机 nonce、`[25..len-1]` 零填充）；绑定发送方地址并触发 `0xFC` 回显 | 不转发 |
@@ -280,11 +282,15 @@ App                         relay                         connector
 
 ### 5.6 端到端认证的 P2P 直连升级（`ch=media-dgram`）
 
-在不可信中转模型（§1）下，当服务端宣告 `capabilities.p2p == "udp"` 时，`ch=media-dgram` 会话可在不依赖任何第三方 STUN 服务器的前提下升级为端到端认证的 UDP P2P 直连，绕过中转媒体带宽上限与配额；打洞失败或直连中断时无缝回退至 §5.5 的中转路径。旧版中转、connector 或 App 忽略未知字段，保持 100% 向后兼容。
+在不可信中转模型（§1）下，`ch=media-dgram` 会话支持两种 P2P 模式：
+- **带中转回退模式**（`capabilities.p2p == "udp"` 且 `capabilities.dgram == "udp"`）：可在不依赖任何第三方 STUN 服务器的前提下升级为端到端认证的 UDP P2P 直连，绕过中转媒体带宽上限与配额；打洞失败或直连中断时无缝回退至 §5.5 的中转路径。
+- **纯 P2P 信令模式**（`capabilities.dgram == "none"` 且 `capabilities.p2pDgram == true`，且 connector 在主机 `auth` 中宣告 `"p2pDgram": true`）：服务端将 `ch=media-dgram` 按 `control` 通道准入与计量（不受 `policy.media.allowed == false` 或 `budget == "media_paused"` 影响），`open`/`ready` 不含 `udp` 字段，禁止二进制帧（收到以 `1008 bad_request` 关闭），并强制 30 秒最大信令生命周期。两端完成端到端握手与候选交换并打通 UDP P2P 直连后立即关闭中转信令连接，释放 `sessionsPerHost` 名额且零媒体流量经过中转；直连生命周期由端到端 3 秒 `PUNCH_PING` 保活、12 秒静默超时以及 App 关闭时发送的 `[c2hToken | 0xFA]` 报文共同维护。
+
+旧版中转、connector 或 App 忽略未知字段，保持 100% 向后兼容；若非 UDP 中转上在线 connector 未宣告 `"p2pDgram": true`，服务端仍返回 `403 dgram_disabled`。
 
 #### 1. 端到端密钥协商（绑定主机与设备身份）
 
-- **connector → App（`challenge` 扩展字段）**：当 `ch == "media-dgram"` 且中转宣告 `capabilities.p2p == "udp"` 时，connector 生成临时 X25519 密钥对 `(hostEphPriv, hostEphPub)`，并用永久 Ed25519 `hostKey` 签发：
+- **connector → App（`challenge` 扩展字段）**：当 `ch == "media-dgram"` 且中转宣告 `capabilities.p2p`（`"udp"` 或纯 P2P 模式下的 `"signal"` + `p2pDgram == true`）时，connector 生成临时 X25519 密钥对 `(hostEphPriv, hostEphPub)`，并用永久 Ed25519 `hostKey` 签发：
   - `hostTranscript = UTF8("miffan-relay/v1 p2p-host\n" + hostId + "\n" + sid + "\n" + ch + "\n" + nonce + "\n" + b64u(hostEphPub))`
   - `hostSig = Ed25519(hostPriv, hostTranscript)`
   - 在 `challenge` 中附带可选字段 `"hostPub": "<b64u 32B>"`、`"ephPub": "<b64u 32B>"`、`"hostSig": "<b64u 64B>"`。
@@ -302,7 +308,7 @@ App                         relay                         connector
 
 #### 2. 候选地址信令（`{"t":"p2p",...}`）
 
-`ok` 之后，两端使用**未连接（unconnected）双栈 UDP 套接字**通过中转的 `0xFD`/`0xFC` 观测自身外网反射地址（`kind = "srflx"`），并枚举本机可用 LAN/Tailscale/IPv6 地址（`kind = "host"`），经会话控制连接发送：
+`ok` 之后，两端使用**未连接（unconnected）双栈 UDP 套接字**，在带中转 UDP 模式下通过中转的 `0xFD`/`0xFC` 观测自身外网反射地址（`kind = "srflx"`），并枚举本机可用 LAN/Tailscale/IPv6 地址（`kind = "host"`）；纯 P2P 模式跳过 `0xFD`/`0xFC` 探测，直接交换 `host` 候选并依赖对端打洞包中的 `prflx`。候选经会话控制连接发送：
 
 ```json
 {
@@ -335,8 +341,8 @@ App                         relay                         connector
 - **直连媒体传输与无缝回退**：
   - 直连媒体报文复用 17 字节头（App → 主机用 `c2hToken`，主机 → App 用 `h2cToken`，`[16]` 为 `0x01`/`0x02`/`0x03`），connector 在直连路径上**跳过中转媒体限速桶**。
   - 两端接收端同时接受直连令牌与中转令牌，切换无丢帧。
-  - 直连期间每秒向对端发送 1 次 `PUNCH_PING` 维持 NAT 映射；连续 2.5 秒未收到任何直连媒体或有效打洞响应时立即切回备用中转路径，并自动尝试重新打洞。
-  - 直连活跃期间每 15 秒向中转发送 17 字节 `0xFB`（连同 `0xFF` NAT 保活），确保中转空闲超时不会误关会话，同时不消耗中转流量与活跃分钟配额。
+  - 带中转回退模式下：直连期间每秒向对端发送 1 次 `PUNCH_PING` 维持 NAT 映射；连续 2.5 秒未收到任何直连媒体或有效打洞响应时立即切回备用中转路径，并自动尝试重新打洞；直连活跃期间每 15 秒向中转发送 17 字节 `0xFB`（连同 `0xFF` NAT 保活），确保中转空闲超时不会误关会话，同时不消耗中转流量与活跃分钟配额。
+  - 纯 P2P 模式下：不发送 `0xFF`/`0xFB`；直连期间每 3 秒发送 1 次 `PUNCH_PING`，连续 12 秒未收到任何直连包即直接终止会话；App 正常关闭时向对端发送 3 次 17 字节 `[c2hToken | 0xFA]` 通知立即释放主机本机端口与槽位。
 
 ### 5.7 主机级 P2P QUIC 隧道与动态直连发现（`ch=p2p`）
 
@@ -423,12 +429,12 @@ relay 只记录 `hostId`、字节数、分钟数与时间。不得记录帧内�
 | 访问码不符 | 401 `unauthorized` |
 | `ch` 非法 | 400 `bad_request` |
 | 电脑不在线 | 404 `host_offline` |
-| `ch` 为 `media` / `media-dgram` 且 `media.allowed=false` | 403 `media_disabled` |
-| `ch=media-dgram` 且中转未启用 `dgram="udp"` | 403 `dgram_disabled` |
-| `ch=media-dgram` 且在线 connector 未声明 `dgram: true` | 403 `dgram_unsupported` |
+| `ch=media-dgram` 且中转已启用 `dgram="udp"` 但在线 connector 未声明 `dgram: true` | 403 `dgram_unsupported` |
+| `ch=media-dgram` 且中转未启用 `dgram="udp"` 且在线 connector 未声明 `p2pDgram: true` | 403 `dgram_disabled` |
 | `ch=p2p` 且在线 connector 未声明 `p2p: true` | 403 `p2p_unsupported` |
+| 按 `media` 计量的会话（`ch=media`，以及 `dgram="udp"` 的 `ch=media-dgram`）且 `media.allowed=false` | 403 `media_disabled` |
 | 全局预算 `closed` | 503 `relay_busy` |
-| `ch` 为 `media` / `media-dgram` 且全局预算 `media_paused` | 503 `relay_busy` |
+| 按 `media` 计量的会话且全局预算 `media_paused` | 503 `relay_busy` |
 | 该电脑任一日/月配额用完 | 429 `quota_exhausted`（`retryAfter` 到重置时间） |
 | 该电脑会话数已达上限 | 429 `too_many_sessions` |
 

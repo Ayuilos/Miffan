@@ -4097,6 +4097,7 @@
   <string name="im_thread_status_connecting">Подключение…</string>
   <string name="im_thread_status_connecting_slow">Медленное подключение…</string>
   <string name="workspace_screen_stream_reason_relay">Соединение идёт через ретранслятор, который пока не передаёт изображение в высоком качестве</string>
+  <string name="workspace_screen_stream_reason_p2p_no_stream">Подключение идёт напрямую по P2P, но этот ретранслятор или клиент на компьютере пока не поддерживает высокопроизводительную P2P-трансляцию</string>
   <string name="workspace_screen_relay_stream_only">Вне дома партнёр всё равно может пользоваться этим компьютером, но пока его экран можно показать только в той же сети.</string>
   <string name="workspace_screen_relay_media_disabled">Этот ретранслятор не поддерживает просмотр экрана. Партнёр всё равно может пользоваться компьютером; чтобы увидеть экран, подключитесь из той же сети или используйте свой ретранслятор.</string>
   <string name="workspace_screen_relay_quota">Время показа экрана через ретранслятор для этого компьютера пока исчерпано. Партнёр всё равно может пользоваться компьютером.</string>

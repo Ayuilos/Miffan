@@ -415,11 +415,36 @@ class RelayClient(
         networkKey: String,
         timeoutMillis: Long = 20_000,
         probeTimeoutMillis: Long = RelayDatagramSession.DEFAULT_PROBE_TIMEOUT_MILLIS,
+        p2pOnlyWaitMillis: Long = RelayDatagramSession.P2P_ONLY_PUNCH_WAIT_MILLIS,
     ): RelayDatagramSession {
         val socket = open(endpoint, hostId, RelayChannel.MEDIA_DGRAM, signer, networkKey, timeoutMillis)
         return try {
             val udp = socket.ready.udp
-                ?: throw RelayException(RelayException.UNREACHABLE, message = "missing udp endpoint")
+            if (udp == null) {
+                if (socket.ready.capabilities?.p2pDgram != true || socket.p2pKeys == null) {
+                    throw RelayException("dgram_disabled", message = "missing udp endpoint")
+                }
+                val session = RelayDatagramSession(
+                    controlSocket = socket,
+                    udpHost = null,
+                    udpPort = 0,
+                    clientToken = null,
+                    udpSocket = DatagramSocket(),
+                    p2pKeys = socket.p2pKeys,
+                    p2pUdp = false,
+                    p2pDirectTimeoutMillis = RelayDatagramSession.P2P_ONLY_DIRECT_TIMEOUT_MILLIS,
+                    p2pKeepaliveIntervalMillis = RelayDatagramSession.P2P_ONLY_KEEPALIVE_INTERVAL_MILLIS,
+                    p2pOnly = true,
+                    allowLoopbackOverride = isLoopbackHostName(endpoint.host),
+                )
+                session.startP2pOnly()
+                if (!session.awaitInitialPunch(p2pOnlyWaitMillis)) {
+                    session.close()
+                    throw RelayException("p2p_unreachable", message = "P2P UDP punch timed out")
+                }
+                session.detachControlAfterP2pOnlyPunch()
+                return session
+            }
             if (udp.port !in 1..65535) {
                 throw RelayException(RelayException.UNREACHABLE, message = "invalid udp port")
             }

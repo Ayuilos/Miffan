@@ -38,6 +38,7 @@ func defaultTiming() timing {
 const (
 	maxConcurrentSessions   = 16
 	maxConcurrentP2pTunnels = 8
+	maxConcurrentP2pDgrams  = 4
 )
 
 type connector struct {
@@ -55,6 +56,7 @@ type connector struct {
 
 	sessions   chan struct{}
 	p2pTunnels chan struct{}
+	p2pDgrams  chan struct{}
 	wg         sync.WaitGroup
 }
 
@@ -147,6 +149,7 @@ func newConnector(paths dataPaths, id *identity, version string, env netEnv, log
 		st:         stateFile{Relays: map[string]state{}},
 		sessions:   make(chan struct{}, maxConcurrentSessions),
 		p2pTunnels: make(chan struct{}, maxConcurrentP2pTunnels),
+		p2pDgrams:  make(chan struct{}, maxConcurrentP2pDgrams),
 	}
 }
 
@@ -390,7 +393,7 @@ func (l *link) controlOnce(ctx context.Context, forceProbe bool) (out outcome) {
 		return handshakeFailure(err, "protocol", c.timing)
 	}
 	sig := c.id.signHost(client.hostHeader(), ch.Nonce)
-	authMsg, _ := json.Marshal(map[string]any{"t": "auth", "sig": sig, "dgram": true, "p2p": true})
+	authMsg, _ := json.Marshal(map[string]any{"t": "auth", "sig": sig, "dgram": true, "p2p": true, "p2pDgram": true})
 	if err := write(websocket.TextMessage, authMsg); err != nil {
 		return outcome{err: err, reason: "network", network: true}
 	}
@@ -598,9 +601,16 @@ func (l *link) startSession(ctx context.Context, sid, ch string, p pace, udpInfo
 		c.log.printf("ignoring malformed open message")
 		return
 	}
-	if ch == "media-dgram" && (udpInfo == nil || udpInfo.Port <= 0 || udpInfo.Port > 65535 || udpInfo.Token == "") {
-		c.log.printf("ignoring malformed media-dgram open message")
-		return
+	if ch == "media-dgram" {
+		if udpInfo == nil {
+			if l.p2pCapable() == "" {
+				c.log.printf("ignoring malformed media-dgram open message")
+				return
+			}
+		} else if udpInfo.Port <= 0 || udpInfo.Port > 65535 || udpInfo.Token == "" {
+			c.log.printf("ignoring malformed media-dgram open message")
+			return
+		}
 	}
 	if ch == "p2p" && udpInfo != nil && (udpInfo.Port <= 0 || udpInfo.Port > 65535 || udpInfo.Token == "") {
 		udpInfo = nil

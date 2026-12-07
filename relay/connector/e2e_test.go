@@ -34,9 +34,10 @@ type fakeRelay struct {
 	pending   map[string]chan *websocket.Conn
 	pings     int
 	registry  []registration
-	authDgram bool
-	authP2p   bool
-	p2pCap    string
+	authDgram    bool
+	authP2p      bool
+	authP2pDgram bool
+	p2pCap       string
 }
 
 type registration struct {
@@ -91,10 +92,11 @@ func (f *fakeRelay) handleHost(w http.ResponseWriter, r *http.Request) {
 	_ = ws.WriteJSON(map[string]string{"t": "challenge", "nonce": nonce})
 	_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
 	var auth struct {
-		T     string
-		Sig   string
-		Dgram bool
-		P2p   bool
+		T        string
+		Sig      string
+		Dgram    bool
+		P2p      bool
+		P2pDgram bool
 	}
 	if err := ws.ReadJSON(&auth); err != nil {
 		ws.Close()
@@ -114,6 +116,7 @@ func (f *fakeRelay) handleHost(w http.ResponseWriter, r *http.Request) {
 	f.hostID = hostID
 	f.authDgram = auth.Dgram
 	f.authP2p = auth.P2p
+	f.authP2pDgram = auth.P2pDgram
 	p2pCap := f.p2pCap
 	f.registry = append(f.registry, registration{hostID, r.URL.Query().Get("hint"), strings.ToLower(r.Host), r.Header.Get("Authorization")})
 	f.mu.Unlock()
@@ -123,7 +126,11 @@ func (f *fakeRelay) handleHost(w http.ResponseWriter, r *http.Request) {
 	}
 	hello := map[string]any{"t": "hello", "hostId": hostID, "usage": map[string]any{"day": "2026-11-01", "budget": "ok"}}
 	if p2pCap != "" {
-		hello["capabilities"] = map[string]any{"dgram": "udp", "p2p": p2pCap}
+		if p2pCap == "signal" {
+			hello["capabilities"] = map[string]any{"dgram": "none", "p2p": "signal", "p2pDgram": true}
+		} else {
+			hello["capabilities"] = map[string]any{"dgram": "udp", "p2p": p2pCap}
+		}
 	}
 	f.cwmu.Lock()
 	_ = ws.WriteJSON(hello)

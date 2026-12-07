@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -223,10 +224,114 @@ func isAllowedCandidateAddr(addr netip.Addr, allowLoopback bool) bool {
 	return true
 }
 
+func isVirtualBridgeIface(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{
+		"docker", "br-", "veth", "virbr", "vmnet", "vboxnet",
+		"cni", "flannel", "podman", "kube", "wsl", "vethernet",
+	} {
+		if strings.HasPrefix(n, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTailscaleAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if addr.Is4() {
+		b := addr.As4()
+		return b[0] == 100 && b[1] >= 64 && b[1] <= 127
+	}
+	if addr.Is6() {
+		b := addr.As16()
+		return b[0] == 0xfd && b[1] == 0x7a && b[2] == 0x11 && b[3] == 0x5c && b[4] == 0xa1 && b[5] == 0xe0
+	}
+	return false
+}
+
+func candidatePriority(ifaceName string, addr netip.Addr, allowLoopback bool) int {
+	addr = addr.Unmap()
+	if isTailscaleAddr(addr) || (allowLoopback && addr.IsLoopback()) {
+		return 0
+	}
+	if isVirtualBridgeIface(ifaceName) {
+		return 4
+	}
+	if addr.Is4() {
+		return 1
+	}
+	if addr.Is6() {
+		b0 := addr.As16()[0]
+		if (b0 & 0xe0) == 0x20 {
+			return 1
+		}
+		if (b0 & 0xfe) == 0xfc {
+			return 2
+		}
+	}
+	return 3
+}
+
 func gatherLocalCandidates(localPort int, srflx *netip.AddrPort, allowLoopback bool) []p2pCandidate {
 	if localPort <= 0 || localPort > 65535 {
 		return nil
 	}
+	type rankedCand struct {
+		ip       string
+		priority int
+	}
+	seenHost := make(map[string]bool)
+	var ranked []rankedCand
+
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 {
+				continue
+			}
+			if iface.Flags&net.FlagLoopback != 0 && !allowLoopback {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				var ip net.IP
+				switch v := a.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				if ip == nil {
+					continue
+				}
+				parsed, ok := netip.AddrFromSlice(ip)
+				if !ok {
+					continue
+				}
+				parsed = parsed.Unmap().WithZone("")
+				if !isAllowedCandidateAddr(parsed, allowLoopback) {
+					continue
+				}
+				s := parsed.String()
+				if seenHost[s] {
+					continue
+				}
+				seenHost[s] = true
+				ranked = append(ranked, rankedCand{
+					ip:       s,
+					priority: candidatePriority(iface.Name, parsed, allowLoopback),
+				})
+			}
+		}
+	}
+
+	sort.SliceStable(ranked, func(i, j int) bool {
+		return ranked[i].priority < ranked[j].priority
+	})
+
 	seen := make(map[string]bool, p2pMaxCandidates)
 	out := make([]p2pCandidate, 0, p2pMaxCandidates)
 	add := func(ip string, port int, kind string) {
@@ -246,51 +351,15 @@ func gatherLocalCandidates(localPort int, srflx *netip.AddrPort, allowLoopback b
 	if srflx != nil && srflx.IsValid() {
 		hostLimit = p2pMaxCandidates - 1
 	}
-
-	if ifaces, err := net.Interfaces(); err == nil {
-		for _, iface := range ifaces {
-			if len(out) >= hostLimit {
-				break
-			}
-			if iface.Flags&net.FlagUp == 0 {
-				continue
-			}
-			if iface.Flags&net.FlagLoopback != 0 && !allowLoopback {
-				continue
-			}
-			addrs, err := iface.Addrs()
-			if err != nil {
-				continue
-			}
-			for _, a := range addrs {
-				if len(out) >= hostLimit {
-					break
-				}
-				var ip net.IP
-				switch v := a.(type) {
-				case *net.IPNet:
-					ip = v.IP
-				case *net.IPAddr:
-					ip = v.IP
-				}
-				if ip == nil {
-					continue
-				}
-				parsed, ok := netip.AddrFromSlice(ip)
-				if !ok {
-					continue
-				}
-				parsed = parsed.Unmap()
-				if !isAllowedCandidateAddr(parsed, allowLoopback) {
-					continue
-				}
-				add(parsed.String(), localPort, "host")
-			}
+	for _, rc := range ranked {
+		if len(out) >= hostLimit {
+			break
 		}
+		add(rc.ip, localPort, "host")
 	}
 
 	if srflx != nil && srflx.IsValid() {
-		addr := srflx.Addr().Unmap()
+		addr := srflx.Addr().Unmap().WithZone("")
 		if isAllowedCandidateAddr(addr, allowLoopback) {
 			add(addr.String(), int(srflx.Port()), "srflx")
 		}
@@ -353,10 +422,16 @@ type p2pManager struct {
 
 	directTimeout time.Duration
 	keepalive     time.Duration
+	p2pOnly       bool
+	onDirectActive func()
+	onDirectLost   func()
 
-	active             atomic.Pointer[p2pActivePeer]
-	lastDirectRecv     atomic.Int64
-	lastDirectActivity atomic.Int64
+	active              atomic.Pointer[p2pActivePeer]
+	lastDirectRecv      atomic.Int64
+	lastDirectActivity  atomic.Int64
+	hasRemoteCands      atomic.Bool
+	everActive          atomic.Bool
+	repliedToClientPing atomic.Bool
 
 	wakeCh chan struct{}
 
@@ -396,10 +471,26 @@ func (m *p2pManager) activePeer() (netip.AddrPort, bool) {
 }
 
 func (m *p2pManager) markDirectMediaRecv(src netip.AddrPort) {
+	src = netip.AddrPortFrom(src.Addr().Unmap().WithZone(""), src.Port())
 	now := time.Now().UnixNano()
 	m.lastDirectActivity.Store(now)
-	if p := m.active.Load(); p != nil && p.addr == src {
-		m.lastDirectRecv.Store(now)
+	if p := m.active.Load(); p != nil {
+		if p.addr == src {
+			m.lastDirectRecv.Store(now)
+		}
+		return
+	}
+	if isAllowedCandidateAddr(src.Addr(), m.allowLoopback) {
+		m.mu.Lock()
+		added := m.addCandidateLocked(src)
+		m.hasRemoteCands.Store(true)
+		if added {
+			m.burstNeeded = true
+		}
+		m.mu.Unlock()
+		if added {
+			m.wake()
+		}
 	}
 }
 
@@ -447,6 +538,7 @@ func (m *p2pManager) tryHandleSignal(raw []byte) bool {
 		}
 		return true
 	}
+	m.hasRemoteCands.Store(true)
 	filtered := filterRemoteCandidates(msg.Cands, m.allowLoopback)
 	if len(filtered) == 0 {
 		return true
@@ -504,15 +596,21 @@ func (m *p2pManager) sendPing(target netip.AddrPort) {
 }
 
 func (m *p2pManager) handlePunchPacket(pkt []byte, src netip.AddrPort) bool {
+	src = netip.AddrPortFrom(src.Addr().Unmap().WithZone(""), src.Port())
 	kind, nonce, ok := decodePunchPacket(m.keys, p2pDirClient, pkt)
 	if !ok {
 		return false
+	}
+	if !isAllowedCandidateAddr(src.Addr(), m.allowLoopback) {
+		return true
 	}
 	now := time.Now()
 	switch kind {
 	case p2pPunchPing:
 		allowReply := false
 		shouldPingBack := false
+		wakeBurst := false
+		cur := m.active.Load()
 		m.mu.Lock()
 		if now.Sub(m.pongWindowStart) >= time.Second {
 			m.pongWindowStart = now
@@ -522,21 +620,28 @@ func (m *p2pManager) handlePunchPacket(pkt []byte, src netip.AddrPort) bool {
 			m.pongCount++
 			allowReply = true
 		}
-		if isAllowedCandidateAddr(src.Addr(), m.allowLoopback) {
-			m.addCandidateLocked(src)
+		added := m.addCandidateLocked(src)
+		m.hasRemoteCands.Store(true)
+		if cur == nil && added {
+			m.burstNeeded = true
+			wakeBurst = true
 		}
-		if m.active.Load() == nil {
+		if allowReply && (cur == nil || cur.addr != src) {
 			shouldPingBack = true
 		}
 		m.mu.Unlock()
 
-		if p := m.active.Load(); p != nil && p.addr == src {
+		if wakeBurst {
+			m.wake()
+		}
+		if cur != nil && cur.addr == src {
 			m.lastDirectRecv.Store(now.UnixNano())
 			m.lastDirectActivity.Store(now.UnixNano())
 		}
 		if allowReply {
 			pong := encodePunchPacket(m.keys, p2pPunchPong, p2pDirHost, nonce)
 			m.writePacket(pong[:], src)
+			m.repliedToClientPing.Store(true)
 		}
 		if shouldPingBack {
 			m.sendPing(src)
@@ -557,21 +662,33 @@ func (m *p2pManager) handlePunchPacket(pkt []byte, src netip.AddrPort) bool {
 		if rttMs < 0 {
 			rttMs = 0
 		}
-		m.lastDirectRecv.Store(now.UnixNano())
-		m.lastDirectActivity.Store(now.UnixNano())
-
+		prevRecv := m.lastDirectRecv.Load()
 		cur := m.active.Load()
 		if cur == nil {
+			m.lastDirectRecv.Store(now.UnixNano())
+			m.lastDirectActivity.Store(now.UnixNano())
+			firstActive := !m.everActive.Swap(true)
 			m.active.Store(&p2pActivePeer{addr: src, rttMs: rttMs, promotedAt: now})
 			if m.log != nil {
 				m.log.printf("session %s: P2P direct active peer=%s rtt=%dms", m.short, src.String(), rttMs)
 			}
+			if firstActive && m.onDirectActive != nil {
+				m.onDirectActive()
+			}
 		} else if cur.addr == src {
+			m.lastDirectRecv.Store(now.UnixNano())
+			m.lastDirectActivity.Store(now.UnixNano())
 			m.active.Store(&p2pActivePeer{addr: src, rttMs: rttMs, promotedAt: cur.promotedAt})
-		} else if now.Sub(cur.promotedAt) >= p2pSwitchHysteresis && rttMs+p2pSwitchMinImproveMs < cur.rttMs {
-			m.active.Store(&p2pActivePeer{addr: src, rttMs: rttMs, promotedAt: now})
-			if m.log != nil {
-				m.log.printf("session %s: P2P direct switched peer=%s rtt=%dms", m.short, src.String(), rttMs)
+		} else {
+			betterRtt := now.Sub(cur.promotedAt) >= p2pSwitchHysteresis && rttMs+p2pSwitchMinImproveMs < cur.rttMs
+			staleCur := prevRecv > 0 && now.Sub(time.Unix(0, prevRecv)) >= 2*m.keepalive
+			if betterRtt || staleCur {
+				m.lastDirectRecv.Store(now.UnixNano())
+				m.lastDirectActivity.Store(now.UnixNano())
+				m.active.Store(&p2pActivePeer{addr: src, rttMs: rttMs, promotedAt: now})
+				if m.log != nil {
+					m.log.printf("session %s: P2P direct switched peer=%s rtt=%dms", m.short, src.String(), rttMs)
+				}
 			}
 		}
 		return true
@@ -683,6 +800,15 @@ func (m *p2pManager) run(ctx context.Context) {
 			last := m.lastDirectRecv.Load()
 			if last > 0 && time.Since(time.Unix(0, last)) > m.directTimeout {
 				m.active.Store(nil)
+				if m.p2pOnly {
+					if m.log != nil {
+						m.log.printf("session %s: P2P direct lost (p2p-only), closing", m.short)
+					}
+					if m.onDirectLost != nil {
+						m.onDirectLost()
+					}
+					return
+				}
 				if m.log != nil {
 					m.log.printf("session %s: P2P direct lost, falling back to relay", m.short)
 				}

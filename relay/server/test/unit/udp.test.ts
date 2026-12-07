@@ -50,6 +50,7 @@ async function connectHost(
   dgram = true,
   host = "relay.test",
   p2p = false,
+  p2pDgram = false,
 ): Promise<FakeSock> {
   const res = await engine.start({ kind: "host", hostId: key.hostId, pub: key.pub }, w.requestCtx(host));
   expect(res.status).toBe(200);
@@ -62,6 +63,7 @@ async function connectHost(
       sig: await key.signChallenge(host, nonce),
       ...(dgram ? { dgram: true } : {}),
       ...(p2p ? { p2p: true } : {}),
+      ...(p2pDgram ? { p2pDgram: true } : {}),
     }),
   );
   return s;
@@ -352,7 +354,7 @@ describe("engine ch=p2p", () => {
     const host = await connectHost(w, engine, key, false, "relay.test", true);
 
     const hello = host.texts.find((t) => t.t === "hello");
-    expect(hello.capabilities).toEqual({ dgram: "none", p2p: "signal" });
+    expect(hello.capabilities).toEqual({ dgram: "none", p2p: "signal", p2pDgram: true });
 
     const cres = await engine.start({ kind: "connect", hostId: key.hostId, ch: "p2p" }, w.requestCtx());
     expect(cres.status).toBe(200);
@@ -367,13 +369,86 @@ describe("engine ch=p2p", () => {
     const ready = app.texts.find((t) => t.t === "ready");
     expect(ready.ch).toBe("p2p");
     expect(ready.udp).toBeUndefined();
-    expect(ready.capabilities).toEqual({ dgram: "none", p2p: "signal" });
+    expect(ready.capabilities).toEqual({ dgram: "none", p2p: "signal", p2pDgram: true });
 
     await engine.onMessage(app, JSON.stringify({ t: "p2p", cands: [] }));
     expect(data.sent.length).toBe(1);
     await engine.onMessage(data, new Uint8Array([9, 8, 7]));
     expect(data.closedWith).toEqual([1008, "bad_request"]);
     expect(app.closedWith).toEqual([1000, "peer_closed"]);
+  });
+});
+
+describe("engine P2P-only media-dgram on non-UDP relay", () => {
+  test("admits ch=media-dgram when host advertises p2pDgram:true even if media is disabled or paused, rejects binary, enforces 30s lifetime", async () => {
+    const w = new World();
+    const engine = new Engine(
+      w.platform(),
+      parseConfig({
+        policy: {
+          media: { allowed: false },
+          limits: { sessionsPerHost: 4, idleTimeoutS: 300 },
+        },
+      }),
+    );
+    const key = await newHostKey();
+    const host = await connectHost(w, engine, key, true, "relay.test", true, true);
+
+    const cres = await engine.start({ kind: "connect", hostId: key.hostId, ch: "media-dgram" }, w.requestCtx());
+    expect(cres.status).toBe(200);
+    const app = w.socks.at(-1)!;
+    const open = host.texts.filter((t) => t.t === "open").at(-1);
+    expect(open.ch).toBe("media-dgram");
+    expect(open.udp).toBeUndefined();
+    expect(open.pace).toEqual({ kbps: 1000, burstKb: 2048 });
+
+    const dres = await engine.start({ kind: "data", hostId: key.hostId, sid: open.sid }, w.requestCtx());
+    expect(dres.status).toBe(200);
+    const data = w.socks.at(-1)!;
+    const ready = app.texts.find((t) => t.t === "ready");
+    expect(ready.ch).toBe("media-dgram");
+    expect(ready.udp).toBeUndefined();
+    expect(ready.pace).toEqual({ kbps: 1000, burstKb: 2048 });
+    expect(ready.capabilities).toEqual({ dgram: "none", p2p: "signal", p2pDgram: true });
+
+    // Up to 16 text frames allowed for handshake + P2P candidate exchange
+    await engine.onMessage(app, JSON.stringify({ t: "auth" }));
+    await engine.onMessage(app, JSON.stringify({ t: "p2p", cands: [] }));
+    expect(data.sent.length).toBe(2);
+
+    // Binary frames rejected immediately with 1008 bad_request
+    await engine.onMessage(app, new Uint8Array([1, 2, 3]));
+    expect(app.closedWith).toEqual([1008, "bad_request"]);
+    expect(data.closedWith).toEqual([1000, "peer_closed"]);
+
+    // Hard 30s lifetime closes unclosed signaling session even when idleTimeoutS=300
+    const cres2 = await engine.start({ kind: "connect", hostId: key.hostId, ch: "media-dgram" }, w.requestCtx());
+    expect(cres2.status).toBe(200);
+    const app2 = w.socks.at(-1)!;
+    const open2 = host.texts.filter((t) => t.t === "open").at(-1);
+    await engine.start({ kind: "data", hostId: key.hostId, sid: open2.sid }, w.requestCtx());
+    const data2 = w.socks.at(-1)!;
+
+    w.t += 31_000;
+    host.autoPing = w.t;
+    app2.autoPing = w.t;
+    data2.autoPing = w.t;
+    await engine.onAlarm();
+    await w.settle();
+    expect(app2.closedWith).toEqual([1000, "idle"]);
+    expect(data2.closedWith).toEqual([1000, "idle"]);
+  });
+
+  test("still returns 403 dgram_disabled on non-UDP relay if host only sent dgram:true and p2p:true without p2pDgram:true (even when media.allowed=false)", async () => {
+    const key = await newHostKey();
+    for (const mediaAllowed of [true, false]) {
+      const w = new World();
+      const engine = new Engine(w.platform(), parseConfig({ policy: { media: { allowed: mediaAllowed } } }));
+      await connectHost(w, engine, key, true, "relay.test", true, false);
+      const r = await engine.start({ kind: "connect", hostId: key.hostId, ch: "media-dgram" }, w.requestCtx());
+      expect(r.status).toBe(403);
+      expect((await r.json()).reason).toBe("dgram_disabled");
+    }
   });
 });
 
