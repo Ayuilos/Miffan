@@ -934,4 +934,86 @@ class NativeSshWorkspaceTransportTest {
         assertTrue(payload.contentEquals(out.toByteArray()))
         assertEquals(setOf(RemoteTransferChannel.SFTP), channels)
     }
+
+    @Test fun largeIncompressibleFileExportPreservesEveryByteUnderBackpressure() {
+        val payload = ByteArray(4 * 1024 * 1024)
+        java.util.Random(0x414b5046L).nextBytes(payload)
+        Files.write(root.resolve("big.apk"), payload)
+        val key = NativeSshWorkspaceTransport.discoverHostKey("127.0.0.1", server.port)
+        val backing = java.io.ByteArrayOutputStream(payload.size)
+        val slowOut = object : OutputStream() {
+            private var written = 0L
+            private var nextPauseAt = 10_000L
+            override fun write(b: Int) {
+                backing.write(b)
+                onWritten(1)
+            }
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                backing.write(b, off, len)
+                onWritten(len)
+            }
+            private fun onWritten(len: Int) {
+                written += len
+                if (written >= nextPauseAt) {
+                    nextPauseAt = written + 32 * 1024
+                    Thread.sleep(2)
+                }
+            }
+        }
+        val channels = mutableSetOf<RemoteTransferChannel>()
+
+        NativeSshWorkspaceTransport.open(config(key.sha256Fingerprint)).use { workspace ->
+            workspace.exportFile("big.apk", slowOut) { channels += it.channel }
+        }
+
+        val actual = backing.toByteArray()
+        assertEquals(payload.size, actual.size)
+        assertTrue("Exported APK bytes differed under backpressure", payload.contentEquals(actual))
+        assertEquals(setOf(RemoteTransferChannel.SSH_STREAM), channels)
+    }
+
+    @Test fun largeCompressibleFileExportPreservesEveryByteUnderBackpressure() {
+        val rng = java.util.Random(0x677a6970L)
+        val payload = java.io.ByteArrayOutputStream(4 * 1024 * 1024).apply {
+            val randomBlock = ByteArray(48 * 1024)
+            val repeatedBlock = ByteArray(16 * 1024) { (it % 29).toByte() }
+            while (size() < 4 * 1024 * 1024) {
+                rng.nextBytes(randomBlock)
+                write(randomBlock)
+                write(repeatedBlock)
+            }
+        }.toByteArray()
+        Files.write(root.resolve("archive.dat"), payload)
+        val key = NativeSshWorkspaceTransport.discoverHostKey("127.0.0.1", server.port)
+        val backing = java.io.ByteArrayOutputStream(payload.size)
+        val slowOut = object : OutputStream() {
+            private var written = 0L
+            private var nextPauseAt = 10_000L
+            override fun write(b: Int) {
+                backing.write(b)
+                onWritten(1)
+            }
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                backing.write(b, off, len)
+                onWritten(len)
+            }
+            private fun onWritten(len: Int) {
+                written += len
+                if (written >= nextPauseAt) {
+                    nextPauseAt = written + 32 * 1024
+                    Thread.sleep(2)
+                }
+            }
+        }
+        val channels = mutableSetOf<RemoteTransferChannel>()
+
+        NativeSshWorkspaceTransport.open(config(key.sha256Fingerprint)).use { workspace ->
+            workspace.exportFile("archive.dat", slowOut) { channels += it.channel }
+        }
+
+        val actual = backing.toByteArray()
+        assertEquals(payload.size, actual.size)
+        assertTrue("Exported gzip stream bytes differed under backpressure", payload.contentEquals(actual))
+        assertEquals(setOf(RemoteTransferChannel.SSH_GZIP_STREAM), channels)
+    }
 }

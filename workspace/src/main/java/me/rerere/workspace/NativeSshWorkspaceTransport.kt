@@ -287,8 +287,10 @@ object NativeSshWorkspaceTransport {
         val passwordAnswer = (config.authentication as? RemoteAuthentication.Password)?.let { PasswordAnswer(it.value) }
         passwordAnswer?.let(session::setUserInfo)
         socketFactory?.let(session::setSocketFactory)
-        // Raise JSch's per-channel input pipe cap from 32 KiB to 1 MiB for streaming channels.
-        session.setConfig("max_input_buffer_size", SESSION_MAX_INPUT_BUFFER_BYTES.toString())
+        // Never set JSch's max_input_buffer_size above its 32 KiB default: JSch 2.28.7's resizable
+        // Channel$MyPipedInputStream.checkSpace(int) silently drops wrapped bytes [0..out-1] when
+        // the circular buffer fills at in == out > 0 and grows. High-throughput channels attach a
+        // fixed-capacity ChannelBytePipe via channel.setOutputStream instead.
         session.timeout = 60_000
         if (keepAlive) session.setServerAliveInterval(10_000)
         try {
@@ -611,11 +613,14 @@ class RemoteWorkspaceSession internal constructor(
         if (!supportsInteractiveTerminal) throw RemoteTerminalUnsupportedException()
         require(columns in 1..4096 && rows in 1..4096) { "Invalid terminal size" }
         var channel: ChannelExec? = null
+        var pipe: ChannelBytePipe? = null
         try {
             val directory = paths.absolute(command?.cwd.orEmpty(), allowRoot = true)
             withSftp { sftp, _ -> requireDirectoryPath(sftp, directory) }
             checkOpen()
             channel = session.openChannel("exec") as ChannelExec
+            pipe = ChannelBytePipe(PROCESS_PIPE_BUFFER_BYTES)
+            channel.setOutputStream(pipe.output, false)
             register(channel)
             channel.setPty(true)
             channel.setPtyType("xterm-256color", columns, rows, 0, 0)
@@ -624,12 +629,13 @@ class RemoteWorkspaceSession internal constructor(
                 command?.shellScript(paths.root, platform)
                     ?: RemoteShell.posixTerminal(paths.root, persistentCommands),
             )
-            val input = channel.inputStream
+            val input = pipe.input
             val output = channel.outputStream
             channel.connect(channelTimeoutMillis)
             unregister(channel)
             return RemoteTerminalSession(this, channel, input, output).also(::track)
         } catch (error: Throwable) {
+            pipe?.closeInput()
             runCatching { channel?.disconnect() }
             channel?.let(::unregister)
             throw error
@@ -645,19 +651,22 @@ class RemoteWorkspaceSession internal constructor(
         require(timeoutMillis > 0)
         checkOpen()
         val channel = session.openChannel("direct-tcpip") as ChannelDirectTCPIP
+        val pipe = ChannelBytePipe(STREAM_PIPE_BUFFER_BYTES)
         val owner = operation.get()
         try {
+            channel.setOutputStream(pipe.output, false)
             owner?.install(channel)
             channel.setHost("127.0.0.1")
             channel.setPort(port)
             channel.setOrgIPAddress("127.0.0.1")
             channel.setOrgPort(0)
             ChannelWindow.widen(channel, STREAM_WINDOW_BYTES, STREAM_PACKET_BYTES)
-            val input = channel.inputStream
+            val input = pipe.input
             val output = channel.outputStream
             channel.connect(timeoutMillis)
             return RemoteChannelStream(this, channel, input, output, null)
         } catch (error: Throwable) {
+            pipe.closeInput()
             runCatching { channel.disconnect() }
             throw error
         } finally { owner?.release(channel) }
@@ -672,14 +681,17 @@ class RemoteWorkspaceSession internal constructor(
         require(path.startsWith("/") && path.none { it == '\u0000' || it == '\n' }) { "Invalid socket path" }
         checkOpen()
         val channel = session.openChannel("direct-streamlocal@openssh.com") as ChannelDirectStreamLocal
+        val pipe = ChannelBytePipe(STREAM_PIPE_BUFFER_BYTES)
         try {
+            channel.setOutputStream(pipe.output, false)
             channel.setSocketPath(path)
             ChannelWindow.widen(channel, STREAM_WINDOW_BYTES, STREAM_PACKET_BYTES)
-            val input = channel.inputStream
+            val input = pipe.input
             val output = channel.outputStream
             channel.connect(channelTimeoutMillis)
             return RemoteChannelStream(this, channel, input, output, null)
         } catch (error: Throwable) {
+            pipe.closeInput()
             runCatching { channel.disconnect() }
             throw error
         }
@@ -689,9 +701,11 @@ class RemoteWorkspaceSession internal constructor(
     fun openProcess(command: String): RemoteChannelStream {
         checkOpen()
         val channel = session.openChannel("exec") as ChannelExec
+        val pipe = ChannelBytePipe(PROCESS_PIPE_BUFFER_BYTES)
         try {
+            channel.setOutputStream(pipe.output, false)
             channel.setCommand(if (platform == RemotePlatform.WINDOWS) RemoteShell.windowsProcessCommand else command)
-            val input = channel.inputStream
+            val input = pipe.input
             val output = channel.outputStream
             val stderr = channel.errStream
             channel.connect(channelTimeoutMillis)
@@ -701,6 +715,7 @@ class RemoteWorkspaceSession internal constructor(
             }
             return RemoteChannelStream(this, channel, input, output, stderr)
         } catch (error: Throwable) {
+            pipe.closeInput()
             runCatching { channel.disconnect() }
             throw error
         }
@@ -831,18 +846,22 @@ class RemoteWorkspaceSession internal constructor(
         val command = "test ! -L $quoted && test -f $quoted || exit $SYMLINK_EXIT_CODE; exec gzip -1 -c < $quoted"
         val channel = session.openChannel("exec") as ChannelExec
         ChannelWindow.widen(channel, EXPORT_STREAM_WINDOW_BYTES, STREAM_PACKET_BYTES)
-        register(channel)
+        val pipe = ChannelBytePipe(STREAM_PIPE_BUFFER_BYTES)
         val stderr = LimitedOutputStream(AtomicInteger(4096))
-        return SftpIdleGuard(sftpIdleTimeoutMillis, channel::disconnect).run { progress ->
+        channel.setCommand(command)
+        channel.setErrStream(stderr)
+        channel.setInputStream(null)
+        channel.setOutputStream(pipe.output, false)
+        register(channel)
+        return SftpIdleGuard(sftpIdleTimeoutMillis) {
+            pipe.closeOutput()
+            channel.disconnect()
+        }.run { progress ->
             try {
-                channel.setCommand(command)
-                channel.setErrStream(stderr)
-                channel.setInputStream(null)
-                val rawIn = channel.inputStream
                 channel.connect(channelTimeoutMillis)
                 progress.touch()
 
-                val pushback = PushbackInputStream(BufferedInputStream(rawIn, 64 * 1024), 2)
+                val pushback = PushbackInputStream(BufferedInputStream(pipe.input, 64 * 1024), 2)
                 val magic = ByteArray(2)
                 var headerRead = 0
                 while (headerRead < 2) {
@@ -914,6 +933,7 @@ class RemoteWorkspaceSession internal constructor(
                     else -> throw IOException("Remote gzip stream failed (exit $code): ${stderr.text().trim()}")
                 }
             } finally {
+                pipe.closeInput()
                 channel.disconnect()
                 unregister(channel)
             }
@@ -936,14 +956,19 @@ class RemoteWorkspaceSession internal constructor(
         val command = "test ! -L $quoted && test -f $quoted || exit $SYMLINK_EXIT_CODE; printf '%s\\n' '$markerText' && exec cat < $quoted"
         val channel = session.openChannel("exec") as ChannelExec
         ChannelWindow.widen(channel, EXPORT_STREAM_WINDOW_BYTES, STREAM_PACKET_BYTES)
-        register(channel)
+        val pipe = ChannelBytePipe(STREAM_PIPE_BUFFER_BYTES)
         val stderr = LimitedOutputStream(AtomicInteger(4096))
-        return SftpIdleGuard(sftpIdleTimeoutMillis, channel::disconnect).run { progress ->
+        channel.setCommand(command)
+        channel.setErrStream(stderr)
+        channel.setInputStream(null)
+        channel.setOutputStream(pipe.output, false)
+        register(channel)
+        return SftpIdleGuard(sftpIdleTimeoutMillis) {
+            pipe.closeOutput()
+            channel.disconnect()
+        }.run { progress ->
             try {
-                channel.setCommand(command)
-                channel.setErrStream(stderr)
-                channel.setInputStream(null)
-                val rawIn = BufferedInputStream(channel.inputStream, 64 * 1024)
+                val rawIn = BufferedInputStream(pipe.input, 64 * 1024)
                 channel.connect(channelTimeoutMillis)
                 progress.touch()
 
@@ -1017,6 +1042,7 @@ class RemoteWorkspaceSession internal constructor(
                     else -> throw IOException("Remote file stream failed (exit $code): ${stderr.text().trim()}")
                 }
             } finally {
+                pipe.closeInput()
                 channel.disconnect()
                 unregister(channel)
             }
@@ -1409,8 +1435,8 @@ private val relayKeepAliveScheduler = java.util.concurrent.Executors.newSingleTh
  */
 private fun closeSshChannelOnIo(channel: Channel, input: InputStream, output: OutputStream, errors: InputStream? = null) {
     sshChannelCleanup.launch {
+        runCatching { input.close() }
         try { channel.disconnect() } finally {
-            runCatching { input.close() }
             runCatching { output.close() }
             runCatching { errors?.close() }
         }
@@ -1587,8 +1613,10 @@ private const val STREAM_WINDOW_BYTES = 4 * 1024 * 1024
 /** Receive window for bulk unidirectional file export streams. */
 private const val EXPORT_STREAM_WINDOW_BYTES = 8 * 1024 * 1024
 private const val STREAM_PACKET_BYTES = 32 * 1024
-/** JSch per-channel PipedInputStream cap (default is 32 KiB). */
-private const val SESSION_MAX_INPUT_BUFFER_BYTES = 1024 * 1024
+/** Fixed-capacity pipe buffer for high-throughput SSH streams (file exports, forwarded sockets). */
+private const val STREAM_PIPE_BUFFER_BYTES = 1024 * 1024
+/** Fixed-capacity pipe buffer for interactive terminals and process stdio channels. */
+private const val PROCESS_PIPE_BUFFER_BYTES = 256 * 1024
 /** SFTP read/write requests kept in flight (JSch's default is 16). */
 private const val SFTP_BULK_REQUESTS = 64
 /** Minimum file size to switch POSIX exports from SFTP to unidirectional SSH streaming. */
