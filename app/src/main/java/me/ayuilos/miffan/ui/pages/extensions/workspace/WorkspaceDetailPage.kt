@@ -185,7 +185,23 @@ fun WorkspaceDetailPage(
     var showInstallDialog by remember { mutableStateOf(false) }
     var showHostVerification by remember { mutableStateOf(false) }
     var searchActive by remember(id) { mutableStateOf(false) }
+    var pendingShareTransferId by remember(id) { mutableStateOf<String?>(null) }
     val context = LocalContext.current
+    fun launchShareChooser(file: java.io.File) {
+        runCatching {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file,
+            )
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/octet-stream"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, null))
+        }
+    }
     LaunchedEffect(state.area, state.path) {
         searchActive = false
     }
@@ -196,11 +212,19 @@ fun WorkspaceDetailPage(
             scope.launch { pagerState.animateScrollToPage(FILES_PAGE) }
         }
     }
-    LaunchedEffect(vm) {
+    LaunchedEffect(vm, lifecycleOwner) {
         vm.transferEvents.collect { event ->
             when (event) {
                 is WorkspaceFileTransferEvent.Completed -> {
-                    if (event.transfer.kind == WorkspaceTransferKind.EXPORT) {
+                    if (event.transfer.kind == WorkspaceTransferKind.CACHE_SHARE &&
+                        event.transfer.id == pendingShareTransferId
+                    ) {
+                        pendingShareTransferId = null
+                        val cached = event.transfer.cachedFile
+                        if (cached != null && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                            launchShareChooser(cached)
+                        }
+                    } else if (event.transfer.kind == WorkspaceTransferKind.EXPORT) {
                         val size = Formatter.formatShortFileSize(
                             context,
                             event.transfer.totalBytes ?: event.transfer.transferredBytes,
@@ -216,13 +240,20 @@ fun WorkspaceDetailPage(
                     }
                 }
                 is WorkspaceFileTransferEvent.Failed -> {
+                    if (event.transfer.id == pendingShareTransferId) {
+                        pendingShareTransferId = null
+                    }
                     toaster.show(
                         event.transfer.errorMessage
                             ?: workspaceStrings.getString(R.string.workspace_export_files_failed),
                         type = ToastType.Error,
                     )
                 }
-                is WorkspaceFileTransferEvent.Cancelled -> Unit
+                is WorkspaceFileTransferEvent.Cancelled -> {
+                    if (event.transfer.id == pendingShareTransferId) {
+                        pendingShareTransferId = null
+                    }
+                }
             }
         }
     }
@@ -454,18 +485,11 @@ fun WorkspaceDetailPage(
                         exportLauncher.launch(entry.name)
                     },
                     onShare = { entry ->
-                        vm.exportToCacheFile(entry, context.cacheDir) { file ->
-                            val uri = FileProvider.getUriForFile(
-                                context,
-                                "${context.packageName}.fileprovider",
-                                file,
-                            )
-                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/octet-stream"
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(Intent.createChooser(intent, null))
+                        val transferId = vm.exportToCacheFile(entry, context.cacheDir) { file ->
+                            launchShareChooser(file)
+                        }
+                        if (transferId != null) {
+                            pendingShareTransferId = transferId
                         }
                     },
                 )

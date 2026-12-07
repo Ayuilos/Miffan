@@ -4,6 +4,8 @@ import java.io.Closeable
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.PortUnreachableException
@@ -41,7 +43,9 @@ class RelayDatagramSession internal constructor(
 ) : Closeable {
     private val token = clientToken.copyOf()
     private val closed = AtomicBoolean(false)
-    private val relayAddress: InetSocketAddress
+    private val relayCandidates: List<InetSocketAddress>
+    @Volatile
+    private var relayAddress: InetSocketAddress
     private val allowLoopback: Boolean
     private val p2pPuncher: RelayP2pPuncher?
     private val staticRelayPath = MutableStateFlow<RelayDatagramPath>(RelayDatagramPath.Relay).asStateFlow()
@@ -61,9 +65,16 @@ class RelayDatagramSession internal constructor(
         require(token.size == TOKEN_SIZE) { "Client token must be $TOKEN_SIZE bytes" }
         require(udpPort in 1..65535) { "Invalid UDP port $udpPort" }
         try {
-            val resolved = InetAddress.getByName(udpHost)
-            relayAddress = InetSocketAddress(resolved, udpPort)
-            allowLoopback = resolved.isLoopbackAddress
+            val allResolved = runCatching { InetAddress.getAllByName(udpHost).toList() }
+                .getOrElse { listOf(InetAddress.getByName(udpHost)) }
+            val picked = buildList {
+                allResolved.firstOrNull { it is Inet6Address }?.let { add(InetSocketAddress(it, udpPort)) }
+                allResolved.firstOrNull { it is Inet4Address }?.let { add(InetSocketAddress(it, udpPort)) }
+                if (isEmpty()) add(InetSocketAddress(allResolved.first(), udpPort))
+            }
+            relayCandidates = picked
+            relayAddress = picked.first()
+            allowLoopback = picked.any { it.address.isLoopbackAddress }
             runCatching { udpSocket.receiveBufferSize = SOCKET_BUFFER_BYTES }
             runCatching { udpSocket.sendBufferSize = SOCKET_BUFFER_BYTES }
             p2pPuncher = p2pKeys?.let { keys ->
@@ -108,52 +119,67 @@ class RelayDatagramSession internal constructor(
 
         val ackBuf = ByteArray(MAX_PACKET_SIZE)
         val ackPkt = DatagramPacket(ackBuf, ackBuf.size)
-        val deadline = System.nanoTime() + timeoutMillis.coerceAtLeast(1) * 1_000_000L
+        val totalDeadline = System.nanoTime() + timeoutMillis.coerceAtLeast(1) * 1_000_000L
+        val perCandidateBudgetMs = if (relayCandidates.size > 1) {
+            minOf(1_200L, (timeoutMillis / relayCandidates.size).coerceAtLeast(400L))
+        } else {
+            timeoutMillis.coerceAtLeast(1)
+        }
         try {
-            while (!closed.get()) {
-                val now = System.nanoTime()
-                if (now >= deadline) return false
-                try {
-                    udpSocket.send(DatagramPacket(req, req.size, relayAddress))
-                } catch (_: PortUnreachableException) {
-                    // Transient ICMP port unreachable while socket/path settles; retry until deadline.
-                } catch (_: IOException) {
-                    return false
-                }
-                val retryEnd = minOf(deadline, System.nanoTime() + PROBE_RETRY_MILLIS * 1_000_000L)
+            for (candidate in relayCandidates) {
+                if (closed.get()) return false
+                val nowStart = System.nanoTime()
+                if (nowStart >= totalDeadline) return false
+                val deadline = minOf(totalDeadline, nowStart + perCandidateBudgetMs * 1_000_000L)
+                relayAddress = candidate
                 while (!closed.get()) {
-                    val waitMs = ((retryEnd - System.nanoTime()) / 1_000_000L).toInt()
-                    if (waitMs <= 0) break
-                    udpSocket.soTimeout = waitMs
-                    ackPkt.length = ackBuf.size
+                    val now = System.nanoTime()
+                    if (now >= deadline) break
                     try {
-                        udpSocket.receive(ackPkt)
-                    } catch (_: SocketTimeoutException) {
-                        break
+                        udpSocket.send(DatagramPacket(req, req.size, candidate))
                     } catch (_: PortUnreachableException) {
-                        continue
+                        // Transient ICMP port unreachable while socket/path settles; retry until deadline.
                     } catch (_: IOException) {
-                        return false
+                        // Address family unreachable (e.g. IPv6 ENETUNREACH on IPv4-only network): try next family.
+                        break
                     }
-                    val src = ackPkt.socketAddress as? InetSocketAddress ?: continue
-                    if (!sameRelaySource(src)) continue
-                    if (wantReflex) {
-                        val reflex = RelayP2pPuncher.parseReflexAck(ackBuf, ackPkt.length, token, nonce)
-                        if (reflex != null) {
+                    val retryEnd = minOf(deadline, System.nanoTime() + PROBE_RETRY_MILLIS * 1_000_000L)
+                    while (!closed.get()) {
+                        val waitMs = ((retryEnd - System.nanoTime()) / 1_000_000L).toInt()
+                        if (waitMs <= 0) break
+                        udpSocket.soTimeout = waitMs
+                        ackPkt.length = ackBuf.size
+                        try {
+                            udpSocket.receive(ackPkt)
+                        } catch (_: SocketTimeoutException) {
+                            break
+                        } catch (_: PortUnreachableException) {
+                            continue
+                        } catch (_: IOException) {
+                            return false
+                        }
+                        val src = ackPkt.socketAddress as? InetSocketAddress ?: continue
+                        if (src.port != candidate.port || src.address != candidate.address) continue
+                        if (wantReflex) {
+                            val reflex = RelayP2pPuncher.parseReflexAck(ackBuf, ackPkt.length, token, nonce)
+                            if (reflex != null) {
+                                relayAddress = candidate
+                                startKeepalive()
+                                startP2p(reflex)
+                                return true
+                            }
+                            continue
+                        }
+                        if (ackPkt.length == req.size &&
+                            matchesToken(ackBuf, token) &&
+                            ackBuf[TOKEN_SIZE] == FLOW_ACK &&
+                            matchesSlice(ackBuf, HEADER_SIZE, nonce)
+                        ) {
+                            relayAddress = candidate
                             startKeepalive()
-                            startP2p(reflex)
+                            startP2p(null)
                             return true
                         }
-                        continue
-                    }
-                    if (ackPkt.length == req.size &&
-                        matchesToken(ackBuf, token) &&
-                        ackBuf[TOKEN_SIZE] == FLOW_ACK &&
-                        matchesSlice(ackBuf, HEADER_SIZE, nonce)
-                    ) {
-                        startKeepalive()
-                        startP2p(null)
-                        return true
                     }
                 }
             }

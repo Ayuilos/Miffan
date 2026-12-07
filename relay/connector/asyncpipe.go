@@ -85,21 +85,28 @@ func (p *asyncStreamPipe) Read(b []byte) (int, error) {
 func (p *asyncStreamPipe) Write(b []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(b), p.writeLocked(b, 0, nil)
+	return p.writeLocked(b, nil)
 }
 
 // WriteFrame writes one stream frame (type, 4-byte length, payload) without building it first.
 // deadlineNano is a unix time in nanoseconds, or 0 for none; a write still waiting for room at the
 // deadline fails the pipe with os.ErrDeadlineExceeded, as the unbuffered pipe did.
 func (p *asyncStreamPipe) WriteFrame(typ byte, payload []byte, deadlineNano int64) error {
-	if deadlineNano > 0 && time.Until(time.Unix(0, deadlineNano)) <= 0 {
-		return os.ErrDeadlineExceeded
-	}
 	var hdr [5]byte
 	hdr[0] = typ
 	binary.BigEndian.PutUint32(hdr[1:], uint32(len(payload)))
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.failure != nil {
+		return p.failure
+	}
+	if p.closed || p.readClosed {
+		return io.ErrClosedPipe
+	}
+	if deadlineNano > 0 && time.Until(time.Unix(0, deadlineNano)) <= 0 {
+		p.failLocked(os.ErrDeadlineExceeded)
+		return os.ErrDeadlineExceeded
+	}
 	var expired bool
 	var timer *time.Timer
 	if deadlineNano > 0 {
@@ -135,26 +142,36 @@ func (p *asyncStreamPipe) WriteFrame(typ byte, payload []byte, deadlineNano int6
 		}
 		return nil
 	}
-	if err := p.writeLocked(hdr[:], 0, wait); err != nil {
+	nHdr, err := p.writeLocked(hdr[:], wait)
+	if err != nil {
+		if nHdr > 0 {
+			p.failLocked(err)
+		}
 		return err
 	}
-	return p.writeLocked(payload, 0, wait)
+	if _, err := p.writeLocked(payload, wait); err != nil {
+		// Header was already buffered; poison the pipe so the peer never sees a truncated frame + EOF.
+		p.failLocked(err)
+		return err
+	}
+	return nil
 }
 
 // writeLocked copies b into the buffer, calling wait (or waiting without a limit) while it is full.
-func (p *asyncStreamPipe) writeLocked(b []byte, _ int64, wait func() error) error {
+func (p *asyncStreamPipe) writeLocked(b []byte, wait func() error) (int, error) {
+	written := 0
 	for len(b) > 0 {
 		if p.failure != nil {
-			return p.failure
+			return written, p.failure
 		}
 		if p.closed || p.readClosed {
-			return io.ErrClosedPipe
+			return written, io.ErrClosedPipe
 		}
 		free := len(p.buf) - p.size
 		if free == 0 {
 			if wait != nil {
 				if err := wait(); err != nil {
-					return err
+					return written, err
 				}
 			} else {
 				p.cond.Wait()
@@ -169,13 +186,14 @@ func (p *asyncStreamPipe) writeLocked(b []byte, _ int64, wait func() error) erro
 			p.size += chunk
 			done += chunk
 		}
+		written += n
 		b = b[n:]
 		p.cond.Broadcast()
 	}
 	if p.failure != nil {
-		return p.failure
+		return written, p.failure
 	}
-	return nil
+	return written, nil
 }
 
 func (p *asyncStreamPipe) failLocked(err error) {

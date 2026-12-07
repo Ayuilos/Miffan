@@ -52,11 +52,13 @@ static JNIEnv* threadEnv() {
 }
 static void event(int kind, int stage, int code) {
     auto e = threadEnv();
+    if (!e || !owner) return;
     e->CallVoidMethod(owner, eventMethod, kind, stage, code);
     if (e->ExceptionCheck()) e->ExceptionClear();
 }
 static int openTcp(unsigned short port) {
     auto e = threadEnv();
+    if (!e || !owner) { errno = ECONNREFUSED; return -1; }
     int fd = e->CallIntMethod(owner, openMethod, (int)port);
     if (e->ExceptionCheck()) { e->ExceptionClear(); fd = -1; }
     if (fd < 0) errno = ECONNREFUSED;
@@ -64,6 +66,7 @@ static int openTcp(unsigned short port) {
 }
 static int openUdp(unsigned char flow) {
     auto e = threadEnv();
+    if (!e || !owner) { errno = ECONNREFUSED; return -1; }
     int fd = e->CallIntMethod(owner, openUdpMethod, (int)flow);
     if (e->ExceptionCheck()) { e->ExceptionClear(); fd = -1; }
     if (fd < 0) errno = ECONNREFUSED;
@@ -71,6 +74,7 @@ static int openUdp(unsigned char flow) {
 }
 static int setup(int format, int w, int h, int fps, void*, int) {
     auto e = threadEnv();
+    if (!e || !owner) return -200;
     bool ok = e->CallBooleanMethod(owner, setupMethod, format, w, h, fps);
     if (e->ExceptionCheck()) { e->ExceptionClear(); ok = false; }
     return ok ? 0 : -200;
@@ -87,6 +91,7 @@ static int submit(PDECODE_UNIT unit) {
     const size_t maxFrame = 16 * 1024 * 1024;
     if (unit->fullLength <= 0 || static_cast<size_t>(unit->fullLength) > maxFrame) return DR_NEED_IDR;
     auto e = threadEnv();
+    if (!e || !owner) return DR_NEED_IDR;
     const size_t length = static_cast<size_t>(unit->fullLength);
     if (!videoFrameDirect || length > videoFrameBuf.size()) {
         size_t capacity = std::min(maxFrame, std::max(length, std::max<size_t>(256 * 1024, videoFrameBuf.size() * 2)));
@@ -103,6 +108,7 @@ static int submit(PDECODE_UNIT unit) {
         if (p->length < 0 || static_cast<size_t>(p->length) > length - offset) return DR_NEED_IDR;
         memcpy(videoFrameBuf.data() + offset, p->data, p->length); offset += p->length;
     }
+    if (offset != length) return DR_NEED_IDR;
     bool ok = e->CallBooleanMethod(owner, frameBufMethod, videoFrameDirect, (jint)length, (jlong)unit->presentationTimeUs,
         unit->frameNumber, unit->frameType == FRAME_TYPE_IDR);
     if (e->ExceptionCheck()) { e->ExceptionClear(); ok = false; }
@@ -122,6 +128,7 @@ static void silentLog(const char* format, ...) {
 }
 static int audioInit(int, const POPUS_MULTISTREAM_CONFIGURATION config, void*, int) {
     auto e = threadEnv();
+    if (!e || !owner) return 0;
     auto mapping = e->NewByteArray(config->channelCount);
     if (mapping) {
         e->SetByteArrayRegion(mapping, 0, config->channelCount, (jbyte*)config->mapping);
@@ -136,6 +143,7 @@ static void audioData(char* data, int length) {
     ++audioPackets;
     if (!audioEnabled.load(std::memory_order_relaxed) || length <= 0 || length > 65536) return;
     auto e = threadEnv();
+    if (!e || !owner) return;
     auto bytes = e->NewByteArray(length);
     if (bytes) {
         e->SetByteArrayRegion(bytes, 0, length, (jbyte*)data);
@@ -144,7 +152,14 @@ static void audioData(char* data, int length) {
     }
     if (e->ExceptionCheck()) e->ExceptionClear();
 }
-static std::string str(JNIEnv* e, jstring s) { const char* p = e->GetStringUTFChars(s, nullptr); std::string r(p); e->ReleaseStringUTFChars(s, p); return r; }
+static std::string str(JNIEnv* e, jstring s) {
+    if (!s) return {};
+    const char* p = e->GetStringUTFChars(s, nullptr);
+    if (!p) return {};
+    std::string r(p);
+    e->ReleaseStringUTFChars(s, p);
+    return r;
+}
 static void fail(JNIEnv* e, const char* message) { auto c = e->FindClass("java/io/IOException"); e->ThrowNew(c, message); e->DeleteLocalRef(c); }
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* v, void*) {
     vm = v;
@@ -192,14 +207,27 @@ static void clearTlsSessionsLocked() {
     for (auto& entry : tlsSessions) SSL_SESSION_free(entry.second);
     tlsSessions.clear();
 }
-static int onNewTlsSession(SSL* ssl, SSL_SESSION* session) {
-    auto* pin = static_cast<std::string*>(SSL_get_ex_data(ssl, pinIndex()));
-    if (!pin || pin->empty()) return 0;
-    std::lock_guard<std::mutex> lock(tlsMutex);
-    if (tlsSessions.size() >= 16 && !tlsSessions.count(*pin)) clearTlsSessionsLocked();
-    auto& slot = tlsSessions[*pin];
+struct TlsPinState {
+    const std::string* pin = nullptr;
+    bool pinVerified = false;
+    SSL_SESSION* pending = nullptr;
+};
+static void storeTlsSessionLocked(const std::string& pin, SSL_SESSION* session) {
+    if (tlsSessions.size() >= 16 && !tlsSessions.count(pin)) clearTlsSessionsLocked();
+    auto& slot = tlsSessions[pin];
     if (slot) SSL_SESSION_free(slot);
-    slot = session; // returning 1 hands ownership of the session to us
+    slot = session;
+}
+static int onNewTlsSession(SSL* ssl, SSL_SESSION* session) {
+    auto* state = static_cast<TlsPinState*>(SSL_get_ex_data(ssl, pinIndex()));
+    if (!state || !state->pin || state->pin->empty()) return 0;
+    if (!state->pinVerified) {
+        if (state->pending) SSL_SESSION_free(state->pending);
+        state->pending = session; // Hold locally until certificate pin verification succeeds.
+        return 1;
+    }
+    std::lock_guard<std::mutex> lock(tlsMutex);
+    storeTlsSessionLocked(*state->pin, session);
     return 1;
 }
 static void evictTlsSession(const std::string& pin) {
@@ -258,6 +286,7 @@ JNI(http) jbyteArray JNICALL Java_me_rerere_stream_StreamNative_http(JNIEnv* e, 
         int code = SSL_get_error(ssl, r);
         return code == SSL_ERROR_WANT_READ ? wait(POLLIN) : code == SSL_ERROR_WANT_WRITE && wait(POLLOUT);
     };
+    TlsPinState pinState{&pin, false, nullptr};
     if (!pin.empty()) {
         {
             auto cp = str(e, certificate), kp = str(e, privateKey);
@@ -269,7 +298,7 @@ JNI(http) jbyteArray JNICALL Java_me_rerere_stream_StreamNative_http(JNIEnv* e, 
             ssl = SSL_new(ctx); if (!ssl || SSL_set_fd(ssl, fd) != 1) error = "TLS socket failed";
         }
         if (!error) {
-            SSL_set_ex_data(ssl, pinIndex(), &pin);
+            SSL_set_ex_data(ssl, pinIndex(), &pinState);
             SSL_SESSION* previous = nullptr;
             {
                 std::lock_guard<std::mutex> lock(tlsMutex);
@@ -285,7 +314,17 @@ JNI(http) jbyteArray JNICALL Java_me_rerere_stream_StreamNative_http(JNIEnv* e, 
             unsigned char expected[32]{};
             for (int i = 0; ok && i < 32; ++i) { unsigned int b; ok = sscanf(pin.c_str() + i * 2, "%2x", &b) == 1; expected[i] = b; }
             X509_free(peer);
-            if (!ok || CRYPTO_memcmp(expected, digest, 32)) { error = "CERTIFICATE_MISMATCH"; evictTlsSession(pin); }
+            if (!ok || CRYPTO_memcmp(expected, digest, 32)) {
+                error = "CERTIFICATE_MISMATCH";
+                evictTlsSession(pin);
+            } else {
+                pinState.pinVerified = true;
+                if (pinState.pending) {
+                    std::lock_guard<std::mutex> lock(tlsMutex);
+                    storeTlsSessionLocked(pin, pinState.pending);
+                    pinState.pending = nullptr;
+                }
+            }
         }
     }
     std::vector<unsigned char> req(e->GetArrayLength(request)); e->GetByteArrayRegion(request, 0, req.size(), (jbyte*)req.data());
@@ -306,6 +345,7 @@ JNI(http) jbyteArray JNICALL Java_me_rerere_stream_StreamNative_http(JNIEnv* e, 
         else if (!(ssl ? tlsWait(r) : (errno == EAGAIN || errno == EINTR) && wait(POLLIN))) { error = "HTTP read failed"; break; }
     }
     if (ssl) SSL_set_ex_data(ssl, pinIndex(), nullptr);
+    if (pinState.pending) { SSL_SESSION_free(pinState.pending); pinState.pending = nullptr; }
     SSL_free(ssl); SSL_CTX_free(ctx); close(fd);
     if (error) { fail(e, error); return nullptr; }
     auto bytes = e->NewByteArray(result.size()); e->SetByteArrayRegion(bytes, 0, result.size(), (jbyte*)result.data()); return bytes;
@@ -381,7 +421,10 @@ JNI(networkStats) jlongArray JNICALL Java_me_rerere_stream_StreamNative_networkS
     bool have = acceptingInput && LiGetEstimatedRttInfo(&rtt, &variance);
     jlong values[] = {n.videoEncrypted, n.audioEncrypted, n.controlV2, have ? (jlong)rtt : -1,
         audioPackets.load(), fecFailureEvents.load(), idrRequestsSent.load()};
-    auto result = e->NewLongArray(7); e->SetLongArrayRegion(result, 0, 7, values); return result;
+    auto result = e->NewLongArray(7);
+    if (!result) return nullptr;
+    e->SetLongArrayRegion(result, 0, 7, values);
+    return result;
 }
 static void tunePairBuf(int fd, int opt) {
     static const int sizes[] = {2 * 1024 * 1024, 1024 * 1024, 512 * 1024};
@@ -391,9 +434,9 @@ static void tunePairBuf(int fd, int opt) {
 }
 JNI(createDatagramPair) jintArray JNICALL Java_me_rerere_stream_StreamNative_createDatagramPair(JNIEnv* e, jobject) {
     int fds[2]{-1, -1};
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds) != 0) {
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0) {
         if (errno != EPROTONOSUPPORT && errno != EAFNOSUPPORT && errno != EOPNOTSUPP) return nullptr;
-        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) != 0) return nullptr;
+        if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, fds) != 0) return nullptr;
     }
     tunePairBuf(fds[0], SO_RCVBUF); tunePairBuf(fds[0], SO_SNDBUF);
     tunePairBuf(fds[1], SO_RCVBUF); tunePairBuf(fds[1], SO_SNDBUF);
@@ -406,9 +449,13 @@ JNI(createDatagramPair) jintArray JNICALL Java_me_rerere_stream_StreamNative_cre
 JNI(sendDatagram) jint JNICALL Java_me_rerere_stream_StreamNative_sendDatagram(JNIEnv* e, jobject,
     jint fd, jbyteArray data, jint offset, jint length, jboolean nonBlocking) {
     if (fd < 0 || !data || offset < 0 || length < 0 || length > 2048) return -1;
-    if (offset + length > e->GetArrayLength(data)) return -1;
+    jsize arrLen = e->GetArrayLength(data);
+    if (offset > arrLen || length > arrLen - offset) return -1;
     char buf[2048];
-    if (length > 0) e->GetByteArrayRegion(data, offset, length, (jbyte*)buf);
+    if (length > 0) {
+        e->GetByteArrayRegion(data, offset, length, (jbyte*)buf);
+        if (e->ExceptionCheck()) return -1;
+    }
     int flags = MSG_NOSIGNAL | (nonBlocking ? MSG_DONTWAIT : 0);
     ssize_t r;
     do {

@@ -663,3 +663,107 @@ describe("BunUdpRelay token lookup", () => {
     }
   });
 });
+
+describe("P0/P1 audit regressions", () => {
+  test("failed rc.accept (400) does not send orphan open/ready or register UDP tokens", async () => {
+    const w = new World();
+    const { platform, registered } = withDgram(w, 8444);
+    const engine = new Engine(platform, parseConfig({}));
+    const key = await newHostKey();
+    const host = await connectHost(w, engine, key, true, "relay.test", true);
+
+    const failingRc = {
+      host: "relay.test",
+      ip: "127.0.0.1",
+      accept: () => new Response(JSON.stringify({ reason: "bad_request" }), { status: 400 }),
+    };
+    const r1 = await engine.start({ kind: "connect", hostId: key.hostId, ch: "media-dgram" }, failingRc);
+    expect(r1.status).toBe(400);
+    expect(host.texts.filter((t) => t.t === "open")).toHaveLength(0);
+
+    // Valid connect followed by failed data upgrade must leave client unpaired and UDP unregistered.
+    const r2 = await engine.start({ kind: "connect", hostId: key.hostId, ch: "media-dgram" }, w.requestCtx());
+    expect(r2.status).toBe(200);
+    const app = w.socks.at(-1)!;
+    const open = host.texts.filter((t) => t.t === "open").at(-1);
+    const r3 = await engine.start({ kind: "data", hostId: key.hostId, sid: open.sid }, failingRc);
+    expect(r3.status).toBe(400);
+    expect(registered.has(open.sid)).toBe(false);
+    expect(app.texts.find((t) => t.t === "ready")).toBeUndefined();
+    // Retry data upgrade with healthy rc must still succeed.
+    const r4 = await engine.start({ kind: "data", hostId: key.hostId, sid: open.sid }, w.requestCtx());
+    expect(r4.status).toBe(200);
+    expect(registered.has(open.sid)).toBe(true);
+    expect(app.texts.find((t) => t.t === "ready")).toBeDefined();
+  });
+
+  test("ch=p2p enforces 30s hard max lifetime even with long idleTimeoutS", async () => {
+    const w = new World();
+    const { platform, registered } = withDgram(w, 8444);
+    const engine = new Engine(platform, parseConfig({ policy: { limits: { sessionsPerHost: 4, idleTimeoutS: 600 } } }));
+    const key = await newHostKey();
+    const host = await connectHost(w, engine, key, true, "relay.test", true);
+
+    await engine.start({ kind: "connect", hostId: key.hostId, ch: "p2p" }, w.requestCtx());
+    const open = host.texts.filter((t) => t.t === "open").at(-1);
+    const app = w.socks.at(-1)!;
+    await engine.start({ kind: "data", hostId: key.hostId, sid: open.sid }, w.requestCtx());
+    const data = w.socks.at(-1)!;
+    expect(registered.has(open.sid)).toBe(true);
+
+    w.t += 31_000;
+    host.autoPing = w.t;
+    app.autoPing = w.t;
+    data.autoPing = w.t;
+    await engine.onAlarm();
+    await w.settle();
+    expect(app.closedWith).toEqual([1000, "idle"]);
+    expect(registered.has(open.sid)).toBe(false);
+  });
+
+  test("BunUdpRelay reflexOnly blocks 0xFF and invalid flow does not hijack bound peer address", async () => {
+    const udp = await BunUdpRelay.create({ port: 0, hostname: "127.0.0.1" });
+    const cTok = crypto.getRandomValues(new Uint8Array(16));
+    const hTok = crypto.getRandomValues(new Uint8Array(16));
+    udp.register("p2p-sid", cTok, hTok, () => false, undefined, { reflexOnly: true });
+
+    const c2Tok = crypto.getRandomValues(new Uint8Array(16));
+    const h2Tok = crypto.getRandomValues(new Uint8Array(16));
+    udp.register("media-sid", c2Tok, h2Tok, () => true);
+
+    const p1 = await udpPeer();
+    const p2 = await udpPeer();
+    const attacker = await udpPeer();
+    try {
+      // reflexOnly rejects 0xFF bind/echo
+      p1.sock.send(Buffer.concat([Buffer.from(cTok), Buffer.from([0xff])]), udp.port, "127.0.0.1");
+      await p1.expectNothing();
+
+      // reflexOnly still answers valid 48B 0xFD
+      const reflexReq = new Uint8Array(48);
+      reflexReq.set(cTok, 0);
+      reflexReq[16] = 0xfd;
+      p1.sock.send(reflexReq, udp.port, "127.0.0.1");
+      expect((await p1.nextPacket()).data[16]).toBe(0xfc);
+
+      // Invalid flow (0x99) from attacker must NOT overwrite bound media peer address
+      p1.sock.send(Buffer.concat([Buffer.from(c2Tok), Buffer.from([0xff])]), udp.port, "127.0.0.1");
+      expect((await p1.nextPacket()).data[16]).toBe(0xfe);
+      p2.sock.send(Buffer.concat([Buffer.from(h2Tok), Buffer.from([0xff])]), udp.port, "127.0.0.1");
+      expect((await p2.nextPacket()).data[16]).toBe(0xfe);
+
+      attacker.sock.send(Buffer.concat([Buffer.from(c2Tok), Buffer.from([0x99])]), udp.port, "127.0.0.1");
+      await attacker.expectNothing();
+
+      p2.sock.send(Buffer.concat([Buffer.from(h2Tok), Buffer.from([0x01]), Buffer.from("legit")]), udp.port, "127.0.0.1");
+      const received = await p1.nextPacket();
+      expect(received.data.subarray(17).toString()).toBe("legit");
+      await attacker.expectNothing();
+    } finally {
+      p1.sock.close();
+      p2.sock.close();
+      attacker.sock.close();
+      udp.close();
+    }
+  });
+});

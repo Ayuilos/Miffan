@@ -113,6 +113,8 @@ internal class SpaceVideoDecoder(
             if (!ready) return
         }
         var startOver = false
+        var notifyKeyframe = false
+        var failedCodec: MediaCodec? = null
         rwLock.readLock().lock()
         try {
             val c = codec ?: return
@@ -122,6 +124,7 @@ internal class SpaceVideoDecoder(
                 val buffer = c.getInputBuffer(index) ?: return
                 if (frame.data.size > buffer.capacity()) {
                     c.queueInputBuffer(index, 0, 0, frame.sequence, 0)
+                    failedCodec = c
                     startOver = true
                     return
                 }
@@ -132,13 +135,16 @@ internal class SpaceVideoDecoder(
                     if (frame.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
                 failures.set(0)
             } catch (_: Exception) {
+                notifyKeyframe = true
+                failedCodec = c
                 if (failures.incrementAndGet() >= 3) startOver = true
-                needKeyframe()
             }
         } finally {
             rwLock.readLock().unlock()
             if (startOver) {
-                rwLock.write { reset() }
+                rwLock.write { if (codec === failedCodec) reset() }
+            }
+            if (notifyKeyframe || startOver) {
                 needKeyframe()
             }
         }

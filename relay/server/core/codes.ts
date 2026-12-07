@@ -73,6 +73,8 @@ export const LIMITS = {
   /** Challenge answer window and "connector must open the data connection" window. */
   challengeMs: 10_000,
   pairMs: 10_000,
+  /** Hard maximum lifetime for short-lived `ch=p2p` signaling sessions (PROTOCOL §5.7). */
+  p2pMaxLifetimeMs: 30_000,
   /** Metering write-back interval (spec R1b §3). */
   flushMs: 30_000,
   /** How long a cached global-budget state may be used when a new session starts. */

@@ -45,8 +45,9 @@ class RelayP2pQuicTest {
     @Before fun start() = server.start()
 
     @After fun stop() {
-        server.close()
+        client.connectionPool.evictAll()
         client.dispatcher.executorService.shutdown()
+        server.close()
     }
 
     @Test fun certPinningTranscriptsAndSshPortMac() {
@@ -167,6 +168,7 @@ class RelayP2pQuicTest {
                 .body("""{"v":1,"impl":"test","capabilities":{"dgram":"none","p2p":"signal"},"edges":[]}""")
                 .build(),
         )
+        val wsClosed = CountDownLatch(1)
         server.enqueue(
             MockResponse.Builder()
                 .webSocketUpgrade(object : WebSocketListener() {
@@ -202,6 +204,15 @@ class RelayP2pQuicTest {
                             )
                         }
                     }
+
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(code, reason)
+                        wsClosed.countDown()
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        wsClosed.countDown()
+                    }
                 })
                 .build(),
         )
@@ -217,6 +228,7 @@ class RelayP2pQuicTest {
                 timeoutMillis = 5_000L,
                 backendFactory = { fakeBackend },
             )
+            assertTrue(wsClosed.await(2, TimeUnit.SECONDS))
             assertNotNull(result.tunnel)
             assertEquals("127.0.0.1:$fastPort", result.tunnel!!.peerAddress)
             result.tunnel!!.close()
@@ -385,6 +397,46 @@ class RelayP2pQuicTest {
             tunnel.close()
         }
         assertFalse(tunnel.isAlive)
+    }
+
+    @Test
+    fun `retired tunnel keeps active streams alive and closes when last stream closes`() {
+        val backend = FakeP2pQuicBackend(
+            localPort = 40000,
+            clientCertSha256 = ByteArray(32) { 1 },
+            expectedUdpToken = null,
+            hostPort = 54321,
+            keysProvider = { null },
+        )
+        assertTrue(backend.connectQuic("127.0.0.1", 54321, ByteArray(32) { 2 }, 1000))
+        val tunnel = RelayP2pQuicTunnel(backend, "127.0.0.1:54321", 10L)
+        val closeFired = AtomicBoolean(false)
+        tunnel.addCloseListener { closeFired.set(true) }
+
+        val sock = tunnel.openSocket()
+        tunnel.retire()
+
+        // Retired tunnel rejects new streams with P2pTunnelDeadException, while existing stream stays live.
+        assertFalse(tunnel.isAlive)
+        assertTrue(backend.isAlive)
+        assertFalse(closeFired.get())
+        try {
+            tunnel.openSocket()
+            fail("Expected P2pTunnelDeadException on retired tunnel")
+        } catch (_: P2pTunnelDeadException) {
+            // expected
+        }
+
+        val data = byteArrayOf(7, 8, 9, 10)
+        sock.getOutputStream().write(data)
+        val readBuf = ByteArray(4)
+        assertEquals(4, sock.getInputStream().read(readBuf))
+        assertArrayEquals(data, readBuf)
+
+        // Closing the final stream tears down the retired tunnel and underlying backend.
+        sock.close()
+        assertFalse(backend.isAlive)
+        assertTrue(closeFired.get())
     }
 
     private fun signEd25519(priv: Ed25519PrivateKeyParameters, message: String): ByteArray {

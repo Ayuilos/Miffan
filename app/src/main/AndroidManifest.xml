@@ -413,6 +413,10 @@
       android:name=".service.UpdateActionReceiver"
       android:exported="false" />
 
+    <receiver
+      android:name=".service.WorkspaceTransferCancelReceiver"
+      android:exported="false" />
+
     <service
       android:name="androidx.work.impl.foreground.SystemForegroundService"
       android:foregroundServiceType="dataSync"

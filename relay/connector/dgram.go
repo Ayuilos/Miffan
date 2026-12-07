@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -289,13 +288,12 @@ func (c *connector) sessionDatagram(
 	if host == "" {
 		host = client.hostname()
 	}
-	relayAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(udpInfo.Port)))
-	if err != nil {
-		c.log.printf("session %s: cannot resolve relay UDP address %s:%d: %v", short, host, udpInfo.Port, err)
+	probeTargets := resolveRelayUDPTargets(ctx, host, udpInfo.Port)
+	if len(probeTargets) == 0 {
+		c.log.printf("session %s: cannot resolve relay UDP address %s:%d", short, host, udpInfo.Port)
 		closeWith(closeError, "internal")
 		return
 	}
-	relayAddrPort := netip.AddrPortFrom(relayAddr.AddrPort().Addr().Unmap(), relayAddr.AddrPort().Port())
 
 	relayConn, err := openRelayUDPSocket()
 	if err != nil {
@@ -310,10 +308,26 @@ func (c *connector) sessionDatagram(
 	if c.timing.handshake > 0 && c.timing.handshake < probeTimeout {
 		probeTimeout = c.timing.handshake
 	}
+	perFamilyTimeout := probeTimeout
+	if len(probeTargets) > 1 && perFamilyTimeout > 1500*time.Millisecond {
+		perFamilyTimeout = 1500 * time.Millisecond
+	}
 	wantReflex := p2pUdp && p2pSessionKeys != nil
-	srflx, err := probeRelayUDP(ctx, relayConn, relayAddrPort, hostToken, probeTimeout, wantReflex)
-	if err != nil {
-		c.log.printf("session %s: relay UDP unreachable (%s:%d): %v", short, host, udpInfo.Port, err)
+	var relayAddrPort netip.AddrPort
+	var srflx *netip.AddrPort
+	var probeErr error
+	for _, targetAP := range probeTargets {
+		obs, perr := probeRelayUDP(ctx, relayConn, targetAP, hostToken, perFamilyTimeout, wantReflex)
+		if perr == nil {
+			relayAddrPort = targetAP
+			srflx = obs
+			probeErr = nil
+			break
+		}
+		probeErr = perr
+	}
+	if probeErr != nil || !relayAddrPort.IsValid() {
+		c.log.printf("session %s: relay UDP unreachable (%s:%d): %v", short, host, udpInfo.Port, probeErr)
 		closeWith(closeError, "udp_unreachable")
 		return
 	}
@@ -610,4 +624,47 @@ func (c *connector) forwardDatagram(
 	_ = ws.WriteClose(closeCode, closeText, time.Now().Add(time.Second))
 	_ = ws.Close()
 	return toRelay.Load(), fromRelay.Load()
+}
+
+// resolveRelayUDPTargets returns up to one IPv6 and one IPv4 UDP target for host:port so
+// dual-stack hosts probe both families (and fall back cleanly when one family is blackholed).
+func resolveRelayUDPTargets(ctx context.Context, host string, port int) []netip.AddrPort {
+	if port <= 0 || port > 65535 {
+		return nil
+	}
+	clean := strings.TrimSpace(strings.Trim(host, "[]"))
+	if clean == "" {
+		return nil
+	}
+	if addr, err := netip.ParseAddr(clean); err == nil {
+		return []netip.AddrPort{netip.AddrPortFrom(addr.Unmap(), uint16(port))}
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", clean)
+	if err != nil || len(ips) == 0 {
+		return nil
+	}
+	var v6, v4 *netip.Addr
+	for _, raw := range ips {
+		ip := raw.Unmap()
+		if ip.Is6() && v6 == nil {
+			cp := ip
+			v6 = &cp
+		} else if ip.Is4() && v4 == nil {
+			cp := ip
+			v4 = &cp
+		}
+		if v6 != nil && v4 != nil {
+			break
+		}
+	}
+	out := make([]netip.AddrPort, 0, 2)
+	if v6 != nil {
+		out = append(out, netip.AddrPortFrom(*v6, uint16(port)))
+	}
+	if v4 != nil {
+		out = append(out, netip.AddrPortFrom(*v4, uint16(port)))
+	}
+	return out
 }

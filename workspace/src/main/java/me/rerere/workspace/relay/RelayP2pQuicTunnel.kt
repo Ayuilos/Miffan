@@ -20,6 +20,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.encodeToString
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
+/** Thrown when the shared host-level P2P QUIC tunnel itself is dead or unable to open streams. */
+class P2pTunnelDeadException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
 /** A host direct SSH address dynamically learned from a signed `ch=p2p` host signal. */
 data class DiscoveredDirectSsh(val host: String, val port: Int)
 
@@ -46,11 +49,16 @@ internal interface P2pQuicBackend : Closeable {
 }
 
 internal object NativeP2pQuicJni {
-    private val loaded = AtomicBoolean(false)
+    @Volatile
+    private var loaded = false
 
     fun ensureLoaded() {
-        if (loaded.compareAndSet(false, true)) {
-            System.loadLibrary("p2pquic")
+        if (loaded) return
+        synchronized(this) {
+            if (!loaded) {
+                System.loadLibrary("p2pquic")
+                loaded = true
+            }
         }
     }
 
@@ -157,10 +165,12 @@ class RelayP2pQuicTunnel internal constructor(
     val rttMillis: Long?,
 ) : Closeable {
     private val closed = AtomicBoolean(false)
+    private val retired = AtomicBoolean(false)
+    private val activeStreams = AtomicInteger(0)
     private val closeListeners = CopyOnWriteArrayList<(RelayP2pQuicTunnel) -> Unit>()
 
     val isAlive: Boolean
-        get() = !closed.get() && backend.isAlive
+        get() = !closed.get() && !retired.get() && backend.isAlive
 
     fun addCloseListener(listener: (RelayP2pQuicTunnel) -> Unit) {
         closeListeners += listener
@@ -169,12 +179,38 @@ class RelayP2pQuicTunnel internal constructor(
         }
     }
 
+    /**
+     * Marks this tunnel retired so no new streams will open on it; if no streams are currently
+     * active it closes immediately, otherwise it closes as soon as the last active stream closes.
+     */
+    fun retire() {
+        retired.set(true)
+        if (activeStreams.get() <= 0) {
+            close()
+        }
+    }
+
     /** Opens a new bidirectional QUIC stream wrapped as a [Socket] for JSch. */
     fun openSocket(timeoutMillis: Int = 5_000): Socket {
-        if (!isAlive) throw IOException("P2P QUIC tunnel is closed")
-        val streamId = backend.openStream(timeoutMillis)
-        if (streamId <= 0L) throw IOException("Failed to open P2P QUIC stream")
-        return P2pQuicStreamSocket(backend, streamId)
+        if (!isAlive) throw P2pTunnelDeadException("P2P QUIC tunnel is closed")
+        activeStreams.incrementAndGet()
+        val streamId = try {
+            backend.openStream(timeoutMillis)
+        } catch (error: Throwable) {
+            releaseStreamSlot()
+            throw if (error is P2pTunnelDeadException) error else P2pTunnelDeadException("Failed to open P2P QUIC stream", error)
+        }
+        if (streamId <= 0L) {
+            releaseStreamSlot()
+            throw P2pTunnelDeadException("Failed to open P2P QUIC stream")
+        }
+        return P2pQuicStreamSocket(backend, streamId, ::releaseStreamSlot)
+    }
+
+    private fun releaseStreamSlot() {
+        if (activeStreams.decrementAndGet() <= 0 && retired.get()) {
+            close()
+        }
     }
 
     fun jschSocketFactory(timeoutMillis: Int = 5_000): com.jcraft.jsch.SocketFactory =
@@ -185,6 +221,7 @@ class RelayP2pQuicTunnel internal constructor(
         }
 
     override fun close() {
+        retired.set(true)
         if (closed.compareAndSet(false, true)) {
             runCatching { backend.close() }
             closeListeners.toList().forEach { listener ->
@@ -197,6 +234,7 @@ class RelayP2pQuicTunnel internal constructor(
 private class P2pQuicStreamSocket(
     private val backend: P2pQuicBackend,
     private val streamId: Long,
+    private val onClosed: () -> Unit,
 ) : Socket() {
     private val closed = AtomicBoolean(false)
     @Volatile private var soTimeoutMillis = 0
@@ -247,6 +285,7 @@ private class P2pQuicStreamSocket(
     override fun close() {
         if (closed.compareAndSet(false, true)) {
             runCatching { backend.streamClose(streamId) }
+            runCatching { onClosed() }
         }
     }
 }
@@ -265,12 +304,21 @@ internal fun RelayClient.openP2pTunnelInternal(
     signer: RelayDeviceSigner,
     networkKey: String,
     timeoutMillis: Long = 15_000L,
+    onCancelRegister: (((() -> Unit)?) -> Unit)? = null,
     backendFactory: () -> P2pQuicBackend = { NativeP2pQuicBackend() },
 ): P2pNegotiationResult {
     val deadlineNanos = System.nanoTime() + timeoutMillis * 1_000_000L
     val backend = backendFactory()
+    val activeSocket = java.util.concurrent.atomic.AtomicReference<RelaySocket?>(null)
+    val cancelled = AtomicBoolean(false)
+    onCancelRegister?.invoke {
+        cancelled.set(true)
+        runCatching { activeSocket.get()?.close() }
+        runCatching { backend.close() }
+    }
     var transferred = false
     try {
+        if (cancelled.get()) throw java.io.InterruptedIOException("P2P negotiation cancelled")
         val remainingOpenMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(1_000L)
         val socket = open(
             endpoint = endpoint,
@@ -281,6 +329,11 @@ internal fun RelayClient.openP2pTunnelInternal(
             timeoutMillis = remainingOpenMs,
             clientCertSha256 = backend.clientCertSha256,
         )
+        activeSocket.set(socket)
+        if (cancelled.get()) {
+            runCatching { socket.close() }
+            throw java.io.InterruptedIOException("P2P negotiation cancelled")
+        }
         try {
             val keys = socket.p2pKeys
                 ?: throw RelayException("bad_signature", message = "Missing P2P session keys")
@@ -422,10 +475,12 @@ internal fun RelayClient.openP2pTunnelInternal(
             transferred = true
             return P2pNegotiationResult(tunnel = tunnel, discoveredSsh = sshList, ready = ready)
         } finally {
+            activeSocket.set(null)
             // Always close `ch=p2p` immediately so zero `sessionsPerHost` slots remain occupied.
             runCatching { socket.close() }
         }
     } finally {
+        onCancelRegister?.invoke(null)
         if (!transferred) {
             runCatching { backend.close() }
         }

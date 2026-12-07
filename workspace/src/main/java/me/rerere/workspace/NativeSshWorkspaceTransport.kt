@@ -828,7 +828,7 @@ class RemoteWorkspaceSession internal constructor(
     ): PosixStreamOutcome {
         checkOpen()
         val quoted = RemoteShell.quote(absolute)
-        val command = "test ! -L $quoted && test -f $quoted || exit $SYMLINK_EXIT_CODE; exec gzip -1 -c -- $quoted"
+        val command = "test ! -L $quoted && test -f $quoted || exit $SYMLINK_EXIT_CODE; exec gzip -1 -c < $quoted"
         val channel = session.openChannel("exec") as ChannelExec
         ChannelWindow.widen(channel, EXPORT_STREAM_WINDOW_BYTES, STREAM_PACKET_BYTES)
         register(channel)
@@ -920,15 +920,48 @@ class RemoteWorkspaceSession internal constructor(
     ): PosixStreamOutcome {
         checkOpen()
         val quoted = RemoteShell.quote(absolute)
-        val command = "test ! -L $quoted && test -f $quoted || exit $SYMLINK_EXIT_CODE; exec cat -- $quoted"
+        val nonce = ByteArray(8).also { java.security.SecureRandom().nextBytes(it) }
+            .joinToString("") { "%02x".format(it) }
+        val markerText = "MIFFAN_RAW_$nonce"
+        val marker = "$markerText\n".toByteArray(Charsets.US_ASCII)
+        val command = "test ! -L $quoted && test -f $quoted || exit $SYMLINK_EXIT_CODE; printf '%s\\n' '$markerText' && exec cat < $quoted"
         val channel = session.openChannel("exec") as ChannelExec
         ChannelWindow.widen(channel, EXPORT_STREAM_WINDOW_BYTES, STREAM_PACKET_BYTES)
         register(channel)
         val stderr = LimitedOutputStream(AtomicInteger(4096))
-        val outputEnded = CountDownLatch(1)
-        val buffered = BufferedOutputStream(out, EXPORT_BUFFER_BYTES)
         return SftpIdleGuard(sftpIdleTimeoutMillis, channel::disconnect).run { progress ->
             try {
+                channel.setCommand(command)
+                channel.setErrStream(stderr)
+                channel.setInputStream(null)
+                val rawIn = BufferedInputStream(channel.inputStream, 64 * 1024)
+                channel.connect(channelTimeoutMillis)
+                progress.touch()
+
+                val header = ByteArray(marker.size)
+                var headerRead = 0
+                while (headerRead < marker.size) {
+                    if (Thread.currentThread().isInterrupted || operation.get()?.isCancelled() == true) {
+                        throw InterruptedIOException("Remote file export cancelled")
+                    }
+                    val count = rawIn.read(header, headerRead, marker.size - headerRead)
+                    if (count < 0) break
+                    headerRead += count
+                }
+                if (headerRead != marker.size || !header.contentEquals(marker)) {
+                    awaitChannelClosed(channel, maxWaitMillis = 2_000L)
+                    val code = channel.exitStatus
+                    if (code == SYMLINK_EXIT_CODE) {
+                        throw IllegalArgumentException("Refusing symbolic link in remote workspace path: $absolute")
+                    }
+                    if (operation.get()?.isCancelled() == true || Thread.currentThread().isInterrupted) {
+                        throw InterruptedIOException("Remote file export cancelled")
+                    }
+                    execExportUnsupported.set(true)
+                    return@run PosixStreamOutcome.FALLBACK
+                }
+
+                val buffered = BufferedOutputStream(out, EXPORT_BUFFER_BYTES)
                 val sink = BoundedProgressOutputStream(
                     delegate = buffered,
                     maxBytes = maxBytes,
@@ -936,35 +969,19 @@ class RemoteWorkspaceSession internal constructor(
                     channel = RemoteTransferChannel.SSH_STREAM,
                     onActivity = progress::touch,
                     onProgress = onProgress,
-                    onFatalError = {
-                        runCatching { channel.disconnect() }
-                        outputEnded.countDown()
-                    },
-                    onCloseFlushDone = { outputEnded.countDown() },
-                    rethrowOnError = false,
                 )
-                channel.setCommand(command)
-                channel.setOutputStream(sink)
-                channel.setErrStream(stderr)
-                channel.setInputStream(null)
-                channel.connect(channelTimeoutMillis)
-                progress.touch()
                 sink.emitStart()
-
-                var settleSpins = 0
-                while (!channel.isClosed && sink.error.get() == null) {
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
                     if (Thread.currentThread().isInterrupted || operation.get()?.isCancelled() == true) {
-                        channel.disconnect()
                         throw InterruptedIOException("Remote file export cancelled")
                     }
-                    if (outputEnded.count > 0L) {
-                        outputEnded.await(20L, TimeUnit.MILLISECONDS)
-                    } else {
-                        Thread.sleep(if (++settleSpins <= 20) 1L else 20L)
-                    }
+                    val count = rawIn.read(buffer)
+                    if (count < 0) break
+                    if (count > 0) sink.write(buffer, 0, count)
                 }
-                sink.error.get()?.let { throw it }
                 buffered.flush()
+                awaitChannelClosed(channel, maxWaitMillis = 2_000L)
                 val code = channel.exitStatus
                 when {
                     code == 0 -> {

@@ -141,10 +141,11 @@ func (c *connector) sessionP2pQuic(
 
 	allowLoopback := isLoopbackHostname(client.hostname())
 	var relayAddrPort netip.AddrPort
-	var srflx *netip.AddrPort
+	var srflxList []netip.AddrPort
 
-	// On Bun relays (`capabilities.p2p == "udp"`), observe our external reflexive address via 0xFD/0xFC
-	// BEFORE handing udpConn to quic.Transport. Failure is non-fatal: local host candidates may still punch.
+	// On Bun relays (`capabilities.p2p == "udp"`), observe our external reflexive addresses across
+	// both IPv6 and IPv4 via 0xFD/0xFC BEFORE handing udpConn to quic.Transport, so IPv4-only
+	// phones still receive a valid IPv4 srflx candidate when the relay is dual-stack.
 	if udpInfo != nil && udpInfo.Port > 0 && udpInfo.Port <= 65535 && udpInfo.Token != "" {
 		if tokenRaw, err := b64u.DecodeString(udpInfo.Token); err == nil && len(tokenRaw) == dgramTokenSize {
 			var hostToken [dgramTokenSize]byte
@@ -153,19 +154,36 @@ func (c *connector) sessionP2pQuic(
 			if host == "" {
 				host = client.hostname()
 			}
-			if resolved, rerr := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(udpInfo.Port))); rerr == nil {
-				relayAddrPort = netip.AddrPortFrom(resolved.AddrPort().Addr().Unmap(), resolved.AddrPort().Port())
-				if relayAddrPort.Addr().IsLoopback() {
+			probeTargets := resolveRelayUDPTargets(ctx, host, udpInfo.Port)
+			probeTimeout := dgramProbeTimeout
+			if c.timing.handshake > 0 && c.timing.handshake < probeTimeout {
+				probeTimeout = c.timing.handshake
+			}
+			perFamilyTimeout := probeTimeout
+			if len(probeTargets) > 1 && perFamilyTimeout > 1500*time.Millisecond {
+				perFamilyTimeout = 1500 * time.Millisecond
+			}
+			for _, targetAP := range probeTargets {
+				if !relayAddrPort.IsValid() {
+					relayAddrPort = targetAP
+				}
+				if targetAP.Addr().IsLoopback() {
 					allowLoopback = true
 				}
-				probeTimeout := dgramProbeTimeout
-				if c.timing.handshake > 0 && c.timing.handshake < probeTimeout {
-					probeTimeout = c.timing.handshake
-				}
-				if observed, perr := probeRelayUDP(ctx, udpConn, relayAddrPort, hostToken, probeTimeout, true); perr == nil {
-					srflx = observed
-				} else {
-					c.log.printf("session %s: ch=p2p reflexive UDP probe skipped/failed: %v", short, perr)
+				if observed, perr := probeRelayUDP(ctx, udpConn, targetAP, hostToken, perFamilyTimeout, true); perr == nil && observed != nil {
+					relayAddrPort = targetAP
+					dup := false
+					for _, existing := range srflxList {
+						if existing == *observed {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						srflxList = append(srflxList, *observed)
+					}
+				} else if perr != nil {
+					c.log.printf("session %s: ch=p2p reflexive UDP probe (%s) skipped/failed: %v", short, targetAP, perr)
 				}
 			}
 		}
@@ -228,7 +246,31 @@ func (c *connector) sessionP2pQuic(
 		localPort = laddr.Port
 	}
 	sshPort := targetSSHPort(target)
-	cands := gatherLocalCandidates(localPort, srflx, allowLoopback)
+	var firstSrflx *netip.AddrPort
+	if len(srflxList) > 0 {
+		firstSrflx = &srflxList[0]
+	}
+	cands := gatherLocalCandidates(localPort, firstSrflx, allowLoopback)
+	if len(srflxList) > 1 {
+		seen := make(map[string]struct{}, len(cands))
+		for _, cand := range cands {
+			seen[cand.IP+":"+strconv.Itoa(cand.Port)] = struct{}{}
+		}
+		for _, extra := range srflxList[1:] {
+			if len(cands) >= p2pMaxCandidates {
+				break
+			}
+			if !isAllowedCandidateAddr(extra.Addr(), allowLoopback) {
+				continue
+			}
+			key := extra.Addr().String() + ":" + strconv.Itoa(int(extra.Port()))
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			cands = append(cands, p2pCandidate{IP: extra.Addr().String(), Port: int(extra.Port()), Kind: "srflx"})
+		}
+	}
 	sigMsg := p2pSignalMsg{
 		T:       "p2p",
 		Cands:   cands,
@@ -402,8 +444,18 @@ func bridgeQuicStreamToTarget(ctx context.Context, stream *quic.Stream, target s
 	}()
 
 	outBuf := make([]byte, 256*1024)
-	toPeer, _ := io.CopyBuffer(stream, local, outBuf)
-	_ = stream.Close()
+	toPeer, outErr := io.CopyBuffer(stream, local, outBuf)
+	if outErr != nil {
+		stream.CancelRead(0)
+		_ = local.Close()
+	} else {
+		_ = stream.Close()
+		drainTimer := time.AfterFunc(5*time.Second, func() {
+			stream.CancelRead(0)
+			_ = local.Close()
+		})
+		defer drainTimer.Stop()
+	}
 	wg.Wait()
 
 	if log != nil && (toPeer >= 1<<20 || fromPeer >= 1<<20) {

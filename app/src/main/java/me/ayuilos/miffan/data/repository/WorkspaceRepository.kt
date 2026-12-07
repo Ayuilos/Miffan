@@ -38,6 +38,7 @@ import me.ayuilos.miffan.data.repository.relay.shouldPreconnect
 import me.rerere.workspace.FileTransferProgress
 import me.rerere.workspace.RemoteRoute
 import me.rerere.workspace.RemoteTransferChannel
+import me.rerere.workspace.relay.P2pTunnelDeadException
 import me.rerere.workspace.relay.RelayChannel
 import me.rerere.workspace.relay.RelayDatagramSession
 import me.rerere.workspace.relay.RelayEndpoint
@@ -394,6 +395,9 @@ class WorkspaceRepository(
         }
     }
 
+    private fun Throwable.isP2pTunnelDead(): Boolean =
+        generateSequence(this) { it.cause }.take(16).any { it is P2pTunnelDeadException }
+
     /** Uses a live P2P QUIC tunnel when available for [hostId], falling back instantly to relay on failure. */
     private suspend fun openThroughP2pOrRelay(
         hostId: String,
@@ -413,8 +417,11 @@ class WorkspaceRepository(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Throwable) {
-                    Log.d(TAG, "P2P QUIC SSH open failed for host=$hostId; falling back to relay: ${error.message}")
-                    pool.evict(hostId, live.tunnel)
+                    val tunnelDead = !live.tunnel.isAlive || error.isP2pTunnelDead()
+                    Log.d(TAG, "P2P QUIC SSH open failed for host=$hostId (tunnelDead=$tunnelDead); falling back to relay: ${error.message}")
+                    if (tunnelDead) {
+                        pool.evict(hostId, live.tunnel)
+                    }
                 }
             }
         }
@@ -431,7 +438,7 @@ class WorkspaceRepository(
             signerProvider = { access.deviceKeys.signer() },
             networkKey = networkKey,
             onUpgraded = {
-                remoteConnections.retireWhenIdle { it.route is RemoteRoute.Relay }
+                remoteConnections.retireWhenIdle { (it.route as? RemoteRoute.Relay)?.hostId == relay.hostId }
             },
         )
     }
@@ -472,8 +479,11 @@ class WorkspaceRepository(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
-                Log.d(TAG, "P2P QUIC screen session failed for host=$hostId; falling back to relay media: ${error.message}")
-                p2pPool?.evict(hostId, live.tunnel)
+                val tunnelDead = !live.tunnel.isAlive || error.isP2pTunnelDead()
+                Log.d(TAG, "P2P QUIC screen session failed for host=$hostId (tunnelDead=$tunnelDead); falling back to relay media: ${error.message}")
+                if (tunnelDead) {
+                    p2pPool?.evict(hostId, live.tunnel)
+                }
             }
         }
         if (!route.socket.ready.policy.media.allowed) throw RelayException("media_disabled")
@@ -2200,7 +2210,9 @@ class WorkspaceRepository(
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Throwable) {
-                        p2pPool?.evict(hostId, liveP2p.tunnel)
+                        if (!liveP2p.tunnel.isAlive || error.isP2pTunnelDead()) {
+                            p2pPool?.evict(hostId, liveP2p.tunnel)
+                        }
                         null
                     }
                     if (p2pSession != null) {

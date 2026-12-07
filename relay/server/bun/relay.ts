@@ -135,7 +135,10 @@ class BunStreamSock implements SlotSock {
       try {
         c.enqueue(encoded);
       } catch {
+        this.closing = true;
         this.closeController();
+        this.cancelInput();
+        this.cleanup();
       }
       return;
     }
@@ -200,7 +203,10 @@ class BunStreamSock implements SlotSock {
       try {
         c.enqueue(chunk);
       } catch {
+        this.closing = true;
         this.closeController();
+        this.cancelInput();
+        this.cleanup();
         return;
       }
     }
@@ -447,7 +453,8 @@ export function createBunRelay(opts: BunRelayOptions) {
     // BunSock closes the connection with 1013 (PROTOCOL §9). SSH flow control keeps an ordinary session
     // far below it; the default (16 MiB per socket) let a few stalled phones take much of a small VPS.
     backpressureLimit: 4 * 1024 * 1024,
-    idleTimeout: 120,
+    // Strictly above LIMITS.livenessAppMs (150s) so Engine enforces 75s host / 150s phone lockscreen liveness.
+    idleTimeout: 180,
     open(ws) {
       ws.data.sock.bind(ws);
     },

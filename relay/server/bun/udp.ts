@@ -2,7 +2,7 @@
 // Single UDP socket multiplexing all `media-dgram` sessions via 16-byte random tokens.
 
 import type { DgramCapability } from "../core/config.ts";
-import type { DgramPlatform } from "../core/engine.ts";
+import type { DgramPlatform, DgramRegisterOptions } from "../core/engine.ts";
 
 const DGRAM_HEADER_BYTES = 17;
 const DGRAM_TOKEN_BYTES = 16;
@@ -10,6 +10,8 @@ const DGRAM_MAX_PACKET = 2048;
 const DGRAM_MAX_PROBE_PACKET = 33; // 16B token + 1B flow + up to 16B probe nonce
 const DGRAM_MIN_REFLEX_PACKET = 48; // strictly larger than max 0xFC reply (44B for IPv6) -> zero amplification
 const DGRAM_MAX_REFLEX_PACKET = 64;
+const DGRAM_MAX_CTRL_PER_SEC = 20;
+const DGRAM_MAX_P2P_REFLEX_TOTAL = 64;
 
 const FLOW_VIDEO = 0x01;
 const FLOW_CONTROL = 0x02;
@@ -116,9 +118,13 @@ interface PeerSlot {
   t2: number;
   t3: number;
   peer?: PeerSlot;
-  /** Last source address seen with this slot's token; `addrHost` is unset until the first packet. */
+  /** Last source address seen with this slot's token; `addrHost` is unset until the first valid packet. */
   addrHost?: string;
   addrPort: number;
+  reflexOnly: boolean;
+  ctrlWindowMs: number;
+  ctrlCount: number;
+  reflexTotal: number;
   onForward: (role: "c" | "h", bytes: number) => boolean;
   onKeepalive?: (role: "c" | "h") => void;
 }
@@ -129,6 +135,7 @@ function makeSlot(
   token: Uint8Array,
   onForward: (role: "c" | "h", bytes: number) => boolean,
   onKeepalive?: (role: "c" | "h") => void,
+  reflexOnly = false,
 ): PeerSlot {
   const tokenBytes = new Uint8Array(token);
   const b = Buffer.from(tokenBytes.buffer, tokenBytes.byteOffset, tokenBytes.byteLength);
@@ -141,9 +148,30 @@ function makeSlot(
     t2: b.readInt32BE(8),
     t3: b.readInt32BE(12),
     addrPort: 0,
+    reflexOnly,
+    ctrlWindowMs: 0,
+    ctrlCount: 0,
+    reflexTotal: 0,
     onForward,
     onKeepalive,
   };
+}
+
+function allowCtrlPacket(slot: PeerSlot, now = Date.now()): boolean {
+  if (now - slot.ctrlWindowMs >= 1000) {
+    slot.ctrlWindowMs = now;
+    slot.ctrlCount = 0;
+  }
+  if (slot.ctrlCount >= DGRAM_MAX_CTRL_PER_SEC) return false;
+  slot.ctrlCount += 1;
+  return true;
+}
+
+function updateSlotAddress(slot: PeerSlot, address: string, port: number): void {
+  if (slot.addrHost !== address || slot.addrPort !== port) {
+    slot.addrHost = address;
+    slot.addrPort = port;
+  }
 }
 
 function isErrno(e: unknown, ...codes: string[]): boolean {
@@ -216,8 +244,8 @@ export class BunUdpRelay {
   platformPort(): DgramPlatform {
     return {
       ...this.capability(),
-      register: (sid, clientToken, hostToken, onForward, onKeepalive) =>
-        this.register(sid, clientToken, hostToken, onForward, onKeepalive),
+      register: (sid, clientToken, hostToken, onForward, onKeepalive, opts) =>
+        this.register(sid, clientToken, hostToken, onForward, onKeepalive, opts),
       unregister: (sid) => this.unregister(sid),
     };
   }
@@ -228,13 +256,15 @@ export class BunUdpRelay {
     hostToken: Uint8Array,
     onForward: (role: "c" | "h", bytes: number) => boolean,
     onKeepalive?: (role: "c" | "h") => void,
+    opts?: DgramRegisterOptions,
   ): void {
     if (clientToken.byteLength !== DGRAM_TOKEN_BYTES || hostToken.byteLength !== DGRAM_TOKEN_BYTES) {
       throw new Error("UDP session tokens must be 16 bytes");
     }
     this.unregister(sid);
-    const clientSlot = makeSlot(sid, "c", clientToken, onForward, onKeepalive);
-    const hostSlot = makeSlot(sid, "h", hostToken, onForward, onKeepalive);
+    const reflexOnly = opts?.reflexOnly === true;
+    const clientSlot = makeSlot(sid, "c", clientToken, onForward, onKeepalive, reflexOnly);
+    const hostSlot = makeSlot(sid, "h", hostToken, onForward, onKeepalive, reflexOnly);
     clientSlot.peer = hostSlot;
     hostSlot.peer = clientSlot;
     this.insertSlot(clientSlot);
@@ -292,34 +322,19 @@ export class BunUdpRelay {
     }
     if (!slot) return;
 
-    if (slot.addrHost !== address || slot.addrPort !== port) {
-      slot.addrHost = address;
-      slot.addrPort = port;
-    }
-
     const flow = buf[DGRAM_TOKEN_BYTES];
-    if (flow === FLOW_BIND) {
-      if (len > DGRAM_MAX_PROBE_PACKET) return;
-      buf[DGRAM_TOKEN_BYTES] = FLOW_ECHO;
-      try {
-        sock.send(buf, port, address);
-      } catch {
-        // ignore transient send failures
-      }
-      return;
-    }
-
-    if (flow === FLOW_P2P_KEEPALIVE) {
-      if (len !== DGRAM_HEADER_BYTES) return;
-      slot.onKeepalive?.(slot.role);
-      return;
-    }
-
     if (flow === FLOW_REFLEX_REQ) {
       if (len < DGRAM_MIN_REFLEX_PACKET || len > DGRAM_MAX_REFLEX_PACKET) return;
       if (port < 1 || port > 65535) return;
+      if (!allowCtrlPacket(slot)) return;
+      if (slot.reflexOnly && slot.reflexTotal >= DGRAM_MAX_P2P_REFLEX_TOTAL) return;
       const parsed = parseUdpAddress(address);
       if (!parsed) return;
+      if (slot.reflexOnly) {
+        slot.reflexTotal += 1;
+      } else {
+        updateSlotAddress(slot, address, port);
+      }
       // Zero-amplification in-place reply: 32B (IPv4) or 44B (IPv6), strictly < 48B min request.
       buf[DGRAM_TOKEN_BYTES] = FLOW_REFLEX_ACK;
       buf[25] = parsed.family;
@@ -334,7 +349,31 @@ export class BunUdpRelay {
       return;
     }
 
+    if (slot.reflexOnly) return;
+
+    if (flow === FLOW_BIND) {
+      if (len > DGRAM_MAX_PROBE_PACKET) return;
+      if (!allowCtrlPacket(slot)) return;
+      updateSlotAddress(slot, address, port);
+      buf[DGRAM_TOKEN_BYTES] = FLOW_ECHO;
+      try {
+        sock.send(buf, port, address);
+      } catch {
+        // ignore transient send failures
+      }
+      return;
+    }
+
+    if (flow === FLOW_P2P_KEEPALIVE) {
+      if (len !== DGRAM_HEADER_BYTES) return;
+      if (!allowCtrlPacket(slot)) return;
+      updateSlotAddress(slot, address, port);
+      slot.onKeepalive?.(slot.role);
+      return;
+    }
+
     if (flow !== FLOW_VIDEO && flow !== FLOW_CONTROL && flow !== FLOW_AUDIO) return;
+    updateSlotAddress(slot, address, port);
 
     const peer = slot.peer;
     if (!peer || peer.addrHost === undefined) return;

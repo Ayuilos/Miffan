@@ -356,4 +356,19 @@ func TestP2pQuicTunnelRejectsWrongClientCert(t *testing.T) {
 	runP2pQuicEndToEnd(t, "signal", true)
 }
 
+func TestResolveRelayUDPTargets(t *testing.T) {
+	ctx := context.Background()
+	v4 := resolveRelayUDPTargets(ctx, "127.0.0.1", 8444)
+	if len(v4) != 1 || v4[0].String() != "127.0.0.1:8444" {
+		t.Fatalf("unexpected v4 targets: %v", v4)
+	}
+	v6 := resolveRelayUDPTargets(ctx, "[::1]", 8444)
+	if len(v6) != 1 || v6[0].String() != "[::1]:8444" {
+		t.Fatalf("unexpected v6 targets: %v", v6)
+	}
+	if bad := resolveRelayUDPTargets(ctx, "127.0.0.1", 0); len(bad) != 0 {
+		t.Fatalf("expected empty for port 0, got %v", bad)
+	}
+}
+
 var _ = json.Marshal

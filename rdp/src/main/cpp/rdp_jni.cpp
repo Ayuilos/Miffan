@@ -704,7 +704,8 @@ static bool inputs(Session* s) {
         // The pass is capped: more may be waiting, so the flag stays up for the next one.
         if (i == 127) s->state->hasCommand.store(true, std::memory_order_release);
         jint data[4] = {};
-        s->env->GetIntArrayRegion(cmd,0,s->env->GetArrayLength(cmd),data);
+        const jsize len = std::min<jsize>(4, s->env->GetArrayLength(cmd));
+        if (len > 0) s->env->GetIntArrayRegion(cmd, 0, len, data);
         s->env->DeleteLocalRef(cmd);
         bool ok = true;
         if (data[0]==1) {
@@ -796,7 +797,8 @@ extern "C" JNIEXPORT void JNICALL Java_me_rerere_rdp_RdpSession_nativeMarkClipbo
 // Whether the loop has anything to do: bytes or an end of stream, input, a clipboard, a pause change, or closing.
 static bool workReady(Session* s, bool wasPaused) {
     auto* st = s->state;
-    if (st->closed.load() || st->hasCommand.load() || st->hasClipboard.load() || st->paused.load() != wasPaused) return true;
+    const bool commandReady = !s->clipboard->dirty && !s->clipboard->awaitingAck && st->hasCommand.load();
+    if (st->closed.load() || commandReady || st->hasClipboard.load() || st->paused.load() != wasPaused) return true;
     std::lock_guard<std::mutex> lock(st->ringMutex);
     return st->count > 0 || st->eof;
 }

@@ -85,11 +85,11 @@ internal class RelayP2pPuncher(
             if (closed) return
             closed = true
             cancelBurstLocked()
+            activeDirect = null
+            _path.value = RelayDatagramPath.Relay
             exec = scheduler
             scheduler = null
         }
-        activeDirect = null
-        _path.value = RelayDatagramPath.Relay
         exec?.shutdownNow()
     }
 
@@ -179,31 +179,30 @@ internal class RelayP2pPuncher(
 
             RelayP2pCrypto.PUNCH_PONG -> {
                 val nonceKey = nonceToLong(decoded.nonce)
-                val pending: PendingPing?
-                synchronized(lock) {
-                    pending = pendingPings.remove(nonceKey)
-                }
-                if (pending == null) return true
-                val rttMs = ((now - pending.sentNanos) / 1_000_000L).coerceAtLeast(0L)
-                lastDirectRecvNanos = now
-                lastDirectActivityNanos = now
-
                 val display = formatEndpoint(src)
-                val cur = activeDirect
-                when {
-                    cur == null -> {
-                        activeDirect = ActivePeer(src, display, rttMs, now)
-                        _path.value = RelayDatagramPath.P2pDirect(display, rttMs)
-                        synchronized(lock) { cancelBurstLocked() }
-                    }
-                    sameEndpoint(cur.addr, src) -> {
-                        activeDirect = cur.copy(rttMillis = rttMs)
-                        _path.value = RelayDatagramPath.P2pDirect(cur.displayAddress, rttMs)
-                    }
-                    now - cur.promotedNanos >= SWITCH_HYSTERESIS_NANOS &&
-                        rttMs + SWITCH_MIN_IMPROVE_MILLIS < (cur.rttMillis ?: Long.MAX_VALUE) -> {
-                        activeDirect = ActivePeer(src, display, rttMs, now)
-                        _path.value = RelayDatagramPath.P2pDirect(display, rttMs)
+                synchronized(lock) {
+                    if (closed) return true
+                    val pending = pendingPings.remove(nonceKey) ?: return true
+                    val rttMs = ((now - pending.sentNanos) / 1_000_000L).coerceAtLeast(0L)
+                    lastDirectRecvNanos = now
+                    lastDirectActivityNanos = now
+
+                    val cur = activeDirect
+                    when {
+                        cur == null -> {
+                            activeDirect = ActivePeer(src, display, rttMs, now)
+                            _path.value = RelayDatagramPath.P2pDirect(display, rttMs)
+                            cancelBurstLocked()
+                        }
+                        sameEndpoint(cur.addr, src) -> {
+                            activeDirect = cur.copy(rttMillis = rttMs)
+                            _path.value = RelayDatagramPath.P2pDirect(cur.displayAddress, rttMs)
+                        }
+                        now - cur.promotedNanos >= SWITCH_HYSTERESIS_NANOS &&
+                            rttMs + SWITCH_MIN_IMPROVE_MILLIS < (cur.rttMillis ?: Long.MAX_VALUE) -> {
+                            activeDirect = ActivePeer(src, display, rttMs, now)
+                            _path.value = RelayDatagramPath.P2pDirect(display, rttMs)
+                        }
                     }
                 }
                 return true
@@ -239,14 +238,14 @@ internal class RelayP2pPuncher(
     }
 
     private fun onWatchdogTick() {
-        val cur = activeDirect ?: return
-        val last = lastDirectRecvNanos
-        if (last > 0L && System.nanoTime() - last > directTimeoutMillis * 1_000_000L) {
-            activeDirect = null
-            _path.value = RelayDatagramPath.Relay
-            synchronized(lock) {
-                if (closed) return
-                val now = System.nanoTime()
+        synchronized(lock) {
+            if (closed) return
+            if (activeDirect == null) return
+            val last = lastDirectRecvNanos
+            val now = System.nanoTime()
+            if (last > 0L && now - last > directTimeoutMillis * 1_000_000L) {
+                activeDirect = null
+                _path.value = RelayDatagramPath.Relay
                 val canRepunch = repunchCount < MAX_REPUNCH_CYCLES &&
                     (lastRepunchNanos == 0L || now - lastRepunchNanos >= REPUNCH_COOLDOWN_NANOS)
                 val exec = scheduler

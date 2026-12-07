@@ -1,18 +1,22 @@
 package me.ayuilos.miffan.data.repository
 
 import android.util.Log
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import me.ayuilos.miffan.data.db.entity.RemoteHostAddress
 import me.ayuilos.miffan.data.db.entity.RemoteHostRelay
 import me.rerere.workspace.relay.P2pNegotiationResult
 import me.rerere.workspace.relay.RelayClient
 import me.rerere.workspace.relay.RelayDeviceSigner
+import me.rerere.workspace.relay.RelayException
 import me.rerere.workspace.relay.RelayP2pQuicTunnel
 import me.rerere.workspace.relay.RelayReady
 
@@ -37,7 +41,9 @@ internal class RemoteHostP2pPool(
         var discoveredSsh: List<RemoteHostAddress> = emptyList(),
         var discoveredAtMillis: Long = 0L,
         var failedAtMillis: Long = 0L,
+        var failureBackoffMillis: Long = FAILURE_BACKOFF_MILLIS,
         var inFlight: Deferred<P2pNegotiationResult?>? = null,
+        var inFlightCancel: (() -> Unit)? = null,
     )
 
     private val lock = Any()
@@ -60,7 +66,7 @@ internal class RemoteHostP2pPool(
             }
             current
         }
-        stale?.let { runCatching { it.close() } }
+        stale?.let { tunnel -> scope.launch { runCatching { tunnel.retire() } } }
         return live
     }
 
@@ -71,7 +77,7 @@ internal class RemoteHostP2pPool(
                 entry.live = null
             }
         }
-        runCatching { tunnel.close() }
+        scope.launch { runCatching { tunnel.close() } }
     }
 
     fun discoveredAddresses(hostId: String, networkKey: String): List<RemoteHostAddress> {
@@ -99,26 +105,35 @@ internal class RemoteHostP2pPool(
         onUpgraded: () -> Unit,
     ) {
         val now = nowMillis()
-        var staleToClose: RelayP2pQuicTunnel? = null
+        var staleToRetire: RelayP2pQuicTunnel? = null
+        var cancelPrev: (() -> Unit)? = null
+        var jobToStart: Deferred<P2pNegotiationResult?>? = null
         synchronized(lock) {
             val existing = entries[hostId]
             val entry = if (existing == null || existing.networkKey != networkKey) {
-                staleToClose = existing?.live?.tunnel
+                staleToRetire = existing?.live?.tunnel
                 existing?.inFlight?.cancel()
+                cancelPrev = existing?.inFlightCancel
                 HostEntry(networkKey).also { entries[hostId] = it }
             } else {
                 existing
             }
             if (entry.live?.tunnel?.isAlive == true) return
             if (entry.inFlight?.isActive == true) return
-            if (entry.failedAtMillis > 0L && now - entry.failedAtMillis < FAILURE_BACKOFF_MILLIS) return
+            if (entry.failedAtMillis > 0L && now - entry.failedAtMillis < entry.failureBackoffMillis) return
 
-            val job = scope.async {
-                runNegotiation(hostId, relay, signerProvider, networkKey, onUpgraded)
+            val selfRef = AtomicReference<Deferred<P2pNegotiationResult?>?>(null)
+            val job = scope.async(start = CoroutineStart.LAZY) {
+                runNegotiation(hostId, relay, signerProvider, networkKey, selfRef, onUpgraded)
             }
+            selfRef.set(job)
             entry.inFlight = job
+            entry.inFlightCancel = null
+            jobToStart = job
         }
-        staleToClose?.let { runCatching { it.close() } }
+        cancelPrev?.let { cancel -> scope.launch { runCatching { cancel() } } }
+        staleToRetire?.let { tunnel -> scope.launch { runCatching { tunnel.retire() } } }
+        jobToStart?.start()
     }
 
     /**
@@ -139,17 +154,25 @@ internal class RemoteHostP2pPool(
     }
 
     fun onNetworkChanged() {
-        val toClose = ArrayList<RelayP2pQuicTunnel>()
+        val toRetire = ArrayList<RelayP2pQuicTunnel>()
         val toCancel = ArrayList<Deferred<*>>()
+        val cancelActions = ArrayList<() -> Unit>()
         synchronized(lock) {
             for (entry in entries.values) {
-                entry.live?.tunnel?.let { toClose += it }
+                entry.live?.tunnel?.let { toRetire += it }
                 entry.inFlight?.let { toCancel += it }
+                entry.inFlightCancel?.let { cancelActions += it }
             }
             entries.clear()
         }
         toCancel.forEach { it.cancel() }
-        toClose.forEach { runCatching { it.close() } }
+        // Never block ConnectivityThread with nativeDestroy/reactorThread.join; soft-retire off-thread.
+        if (toRetire.isNotEmpty() || cancelActions.isNotEmpty()) {
+            scope.launch {
+                cancelActions.forEach { runCatching { it() } }
+                toRetire.forEach { runCatching { it.retire() } }
+            }
+        }
     }
 
     private fun runNegotiation(
@@ -157,8 +180,10 @@ internal class RemoteHostP2pPool(
         relay: RemoteHostRelay,
         signerProvider: () -> RelayDeviceSigner,
         networkKey: String,
+        selfRef: AtomicReference<Deferred<P2pNegotiationResult?>?>,
         onUpgraded: () -> Unit,
     ): P2pNegotiationResult? {
+        val selfJob = selfRef.get()
         var result: P2pNegotiationResult? = null
         try {
             val signer = signerProvider()
@@ -168,6 +193,20 @@ internal class RemoteHostP2pPool(
                 signer = signer,
                 networkKey = networkKey,
                 timeoutMillis = NEGOTIATION_TIMEOUT_MILLIS,
+                onCancelRegister = { cancelFn ->
+                    var cancelNow = false
+                    synchronized(lock) {
+                        val entry = entries[hostId]
+                        if (entry != null && entry.inFlight === selfJob) {
+                            entry.inFlightCancel = cancelFn
+                        } else if (cancelFn != null) {
+                            cancelNow = true
+                        }
+                    }
+                    if (cancelNow) {
+                        runCatching { cancelFn?.invoke() }
+                    }
+                },
             )
             val now = nowMillis()
             val sshAddrs = result.discoveredSsh.map { RemoteHostAddress(it.host, it.port) }
@@ -176,7 +215,7 @@ internal class RemoteHostP2pPool(
             var replaced: RelayP2pQuicTunnel? = null
             synchronized(lock) {
                 val entry = entries[hostId]
-                if (entry != null && entry.networkKey == networkKey) {
+                if (entry != null && entry.networkKey == networkKey && entry.inFlight === selfJob) {
                     if (sshAddrs.isNotEmpty()) {
                         entry.discoveredSsh = sshAddrs
                         entry.discoveredAtMillis = now
@@ -185,13 +224,15 @@ internal class RemoteHostP2pPool(
                         replaced = entry.live?.tunnel
                         entry.live = LiveP2pTunnel(tunnel, result.ready)
                         entry.failedAtMillis = 0L
+                        entry.failureBackoffMillis = FAILURE_BACKOFF_MILLIS
                         accepted = true
                     } else {
                         entry.failedAtMillis = now
+                        entry.failureBackoffMillis = FAILURE_BACKOFF_MILLIS
                     }
                 }
             }
-            replaced?.let { runCatching { it.close() } }
+            replaced?.let { runCatching { it.retire() } }
             if (tunnel != null && !accepted) {
                 runCatching { tunnel.close() }
             } else if (tunnel != null) {
@@ -208,10 +249,14 @@ internal class RemoteHostP2pPool(
         } catch (error: Throwable) {
             result?.tunnel?.let { runCatching { it.close() } }
             val now = nowMillis()
+            val isUnsupported = generateSequence(error) { it.cause }.take(8)
+                .any { it is RelayException && it.reason == "p2p_unsupported" }
+            val backoff = if (isUnsupported) UNSUPPORTED_BACKOFF_MILLIS else FAILURE_BACKOFF_MILLIS
             synchronized(lock) {
                 val entry = entries[hostId]
-                if (entry != null && entry.networkKey == networkKey) {
+                if (entry != null && entry.networkKey == networkKey && entry.inFlight === selfJob) {
                     entry.failedAtMillis = now
+                    entry.failureBackoffMillis = backoff
                 }
             }
             Log.d(TAG, "Background ch=p2p upgrade skipped/failed for host=$hostId: ${error.message}")
@@ -219,8 +264,9 @@ internal class RemoteHostP2pPool(
         } finally {
             synchronized(lock) {
                 val entry = entries[hostId]
-                if (entry != null && entry.networkKey == networkKey) {
+                if (entry != null && entry.inFlight === selfJob) {
                     entry.inFlight = null
+                    entry.inFlightCancel = null
                 }
             }
         }
@@ -230,6 +276,7 @@ internal class RemoteHostP2pPool(
         private const val TAG = "RemoteHostP2pPool"
         private const val NEGOTIATION_TIMEOUT_MILLIS = 15_000L
         private const val FAILURE_BACKOFF_MILLIS = 30_000L
+        private const val UNSUPPORTED_BACKOFF_MILLIS = 30 * 60 * 1000L
         private const val DISCOVERED_SSH_TTL_MILLIS = 15 * 60 * 1000L
     }
 }

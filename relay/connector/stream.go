@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -100,6 +101,7 @@ type streamConn struct {
 	readDeadline time.Time
 	rdWake       chan struct{}
 	frames       chan streamReadItem
+	done         chan struct{}
 	rtimer       *time.Timer // reused by ReadMessage, which has one caller at a time
 }
 
@@ -122,6 +124,7 @@ func newStreamConn(cancel context.CancelFunc, pw streamWriteCloser, body io.Read
 		body:   body,
 		rdWake: make(chan struct{}, 1),
 		frames: make(chan streamReadItem, 64),
+		done:   make(chan struct{}),
 	}
 	go sc.readLoop()
 	return sc
@@ -234,8 +237,12 @@ func (s *streamConn) readLoop() {
 }
 
 func (s *streamConn) pushFrame(item streamReadItem) bool {
-	s.frames <- item
-	return true
+	select {
+	case s.frames <- item:
+		return true
+	case <-s.done:
+		return false
+	}
 }
 
 func (s *streamConn) ReadMessage() (int, []byte, error) {
@@ -370,7 +377,8 @@ func (s *streamConn) Close() error {
 	if s.closed.Swap(true) {
 		return nil
 	}
-	_ = s.pw.Close()
+	close(s.done)
+	_ = s.pw.CloseWithError(net.ErrClosed)
 	_ = s.body.Close()
 	s.cancel()
 	return nil

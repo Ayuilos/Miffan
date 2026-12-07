@@ -18,6 +18,7 @@ import me.ayuilos.miffan.RouteActivity
 import me.ayuilos.miffan.data.repository.WorkspaceFileTransfer
 import me.ayuilos.miffan.data.repository.WorkspaceTransferKind
 import me.ayuilos.miffan.data.repository.WorkspaceTransferStatus
+import me.ayuilos.miffan.service.WorkspaceTransferCancelReceiver
 import me.ayuilos.miffan.service.WorkspaceTransferForegroundService
 import me.rerere.workspace.RemoteTransferChannel
 
@@ -78,14 +79,14 @@ internal object WorkspaceTransferNotifications {
     fun progress(context: Context, activeTransfers: List<WorkspaceFileTransfer>): Notification {
         ensureChannels(context)
         val primary = activeTransfers.firstOrNull()
-        val cancelIntent = Intent(context, WorkspaceTransferForegroundService::class.java)
-            .setAction(WorkspaceTransferForegroundService.ACTION_CANCEL)
+        val cancelIntent = Intent(context, WorkspaceTransferCancelReceiver::class.java)
+            .setAction(WorkspaceTransferCancelReceiver.ACTION_CANCEL)
             .apply {
                 if (activeTransfers.size == 1 && primary != null) {
-                    putExtra(WorkspaceTransferForegroundService.EXTRA_TRANSFER_ID, primary.id)
+                    putExtra(WorkspaceTransferCancelReceiver.EXTRA_TRANSFER_ID, primary.id)
                 }
             }
-        val cancelPending = PendingIntent.getService(
+        val cancelPending = PendingIntent.getBroadcast(
             context,
             PROGRESS_ID,
             cancelIntent,

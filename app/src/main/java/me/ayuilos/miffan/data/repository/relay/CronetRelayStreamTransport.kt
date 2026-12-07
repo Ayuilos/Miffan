@@ -1,6 +1,7 @@
 package me.ayuilos.miffan.data.repository.relay
 
 import android.content.Context
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -93,19 +94,22 @@ class CronetRelayStreamTransport(
 
     override fun get(url: String, headers: Map<String, String>, timeoutMillis: Int): RelayHttpResponse {
         val managed = acquireEngine(url)
-        try {
-            return getWith(managed.engine, url, headers, timeoutMillis)
-        } finally {
-            releaseEngine(managed)
-        }
+        return getWith(managed, url, headers, timeoutMillis)
     }
 
-    private fun getWith(engine: ExperimentalCronetEngine, url: String, headers: Map<String, String>, timeoutMillis: Int): RelayHttpResponse {
+    private fun getWith(managed: ManagedEngine, url: String, headers: Map<String, String>, timeoutMillis: Int): RelayHttpResponse {
+        val engine = managed.engine
         val latch = CountDownLatch(1)
         val bodyOut = ByteArrayOutputStream()
         var status = 0
         var failure: Throwable? = null
         val done = AtomicBoolean(false)
+        val engineReleased = AtomicBoolean(false)
+        fun releaseEngineAsync() {
+            if (engineReleased.compareAndSet(false, true)) {
+                warmupExecutor.execute { releaseEngine(managed) }
+            }
+        }
 
         val callback = object : UrlRequest.Callback() {
             override fun onRedirectReceived(request: UrlRequest, info: UrlResponseInfo, newLocationUrl: String) {
@@ -146,6 +150,7 @@ class CronetRelayStreamTransport(
 
             override fun onSucceeded(request: UrlRequest, info: UrlResponseInfo) {
                 if (done.compareAndSet(false, true)) latch.countDown()
+                releaseEngineAsync()
             }
 
             override fun onFailed(request: UrlRequest, info: UrlResponseInfo?, error: CronetException) {
@@ -153,6 +158,7 @@ class CronetRelayStreamTransport(
                     failure = error
                     latch.countDown()
                 }
+                releaseEngineAsync()
             }
 
             override fun onCanceled(request: UrlRequest, info: UrlResponseInfo?) {
@@ -160,14 +166,19 @@ class CronetRelayStreamTransport(
                     if (status == 0) failure = IOException("Cronet request canceled")
                     latch.countDown()
                 }
+                releaseEngineAsync()
             }
         }
 
-        val req = engine.newUrlRequestBuilder(url, callback, callbackExecutor).apply {
-            setHttpMethod("GET")
-            for ((k, v) in headers) addHeader(k, v)
-        }.build()
-        req.start()
+        val req = try {
+            engine.newUrlRequestBuilder(url, callback, callbackExecutor).apply {
+                setHttpMethod("GET")
+                for ((k, v) in headers) addHeader(k, v)
+            }.build().also { it.start() }
+        } catch (error: Throwable) {
+            releaseEngineAsync()
+            throw error
+        }
 
         if (!latch.await(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)) {
             if (done.compareAndSet(false, true)) failure = IOException("Cronet GET timed out after $timeoutMillis ms")
@@ -221,20 +232,32 @@ class CronetRelayStreamTransport(
         synchronized(engineLock) {
             val added = hint != null && quicHints.add(hint)
             val current = cachedEngine
-            if (current != null && !added) {
+            if (current != null && !added && !current.retired && !current.shutDown.get()) {
                 current.activeOps.incrementAndGet()
                 return current
             }
-            // A new relay host needs an engine with its QUIC hint. The old one stays up for the requests
-            // still on it, but is not leaked: it ends with its last user (at once, when it has none, which
-            // also frees the on-disk QUIC cache for the new engine).
-            if (current != null) {
+            // If an idle engine holds the on-disk QUIC cache, clear cachedEngine and try shutting it down
+            // first so the replacement can reuse the cache; if building the new engine fails, roll back
+            // the hint so subsequent calls never see a shut-down engine.
+            if (current != null && current.activeOps.get() == 0) {
                 current.retired = true
-                if (current.activeOps.get() == 0) shutdownEngine(current)
+                cachedEngine = null
+                shutdownEngineLocked(current, attempt = 0)
             }
             val hintsSnapshot = LinkedHashSet(quicHints)
-            val built = buildEngineLocked(hintsSnapshot, wantDiskCache = !diskCacheActive)
-                ?: throw IOException("No native Cronet or HttpEngine QUIC provider available")
+            val built = try {
+                buildEngineLocked(hintsSnapshot, wantDiskCache = !diskCacheActive)
+            } catch (error: Throwable) {
+                if (added) quicHints.remove(hint)
+                throw error
+            }
+            if (built == null) {
+                if (added) quicHints.remove(hint)
+                throw IOException("No native Cronet or HttpEngine QUIC provider available")
+            }
+            if (current != null && !current.retired) {
+                current.retired = true
+            }
             val managed = ManagedEngine(built.first, built.second)
             if (built.second) diskCacheActive = true
             managed.activeOps.incrementAndGet()
@@ -245,14 +268,31 @@ class CronetRelayStreamTransport(
 
     private fun releaseEngine(managed: ManagedEngine) {
         if (managed.activeOps.decrementAndGet() <= 0 && managed.retired) {
-            warmupExecutor.execute { synchronized(engineLock) { shutdownEngine(managed) } }
+            warmupExecutor.execute { synchronized(engineLock) { shutdownEngineLocked(managed, attempt = 0) } }
         }
     }
 
-    private fun shutdownEngine(managed: ManagedEngine) {
-        if (!managed.shutDown.compareAndSet(false, true)) return
-        runCatching { managed.engine.shutdown() }
-        if (managed.usesDiskCache) diskCacheActive = false
+    private fun shutdownEngineLocked(managed: ManagedEngine, attempt: Int) {
+        if (managed.shutDown.get() || managed.activeOps.get() > 0) return
+        try {
+            managed.engine.shutdown()
+            managed.shutDown.set(true)
+            if (managed.usesDiskCache) diskCacheActive = false
+        } catch (error: IllegalStateException) {
+            if (attempt < MAX_SHUTDOWN_RETRIES) {
+                timeoutScheduler.schedule(
+                    { warmupExecutor.execute { synchronized(engineLock) { shutdownEngineLocked(managed, attempt + 1) } } },
+                    200L * (attempt + 1),
+                    TimeUnit.MILLISECONDS,
+                )
+            } else {
+                Log.w(TAG, "Deferred Cronet engine shutdown failed after retries: ${error.message}")
+            }
+        } catch (error: Throwable) {
+            managed.shutDown.set(true)
+            if (managed.usesDiskCache) diskCacheActive = false
+            Log.w(TAG, "Cronet engine shutdown error: ${error.message}")
+        }
     }
 
     /** Builds an engine, with the on-disk QUIC cache (0-RTT after a restart) when [wantDiskCache] and it works. */
@@ -437,7 +477,7 @@ class CronetRelayStreamTransport(
             }
 
             override fun onSucceeded(stream: BidirectionalStream, info: UrlResponseInfo) {
-                markTerminated()
+                markTerminated(releaseEngine = true)
                 if (!finishOnce.compareAndSet(false, true)) return
                 val status = httpStatus
                 if (status != 0 && status != 200) {
@@ -453,14 +493,14 @@ class CronetRelayStreamTransport(
 
             override fun onFailed(stream: BidirectionalStream, info: UrlResponseInfo?, error: CronetException) {
                 connectTimeoutFuture?.cancel(false)
-                markTerminated()
+                markTerminated(releaseEngine = true)
                 if (!finishOnce.compareAndSet(false, true)) return
                 listener.onFailure(this@CronetBidirectionalWrapper, error)
             }
 
             override fun onCanceled(stream: BidirectionalStream, info: UrlResponseInfo?) {
                 connectTimeoutFuture?.cancel(false)
-                markTerminated()
+                markTerminated(releaseEngine = true)
                 if (!finishOnce.compareAndSet(false, true)) return
                 listener.onClosed(this@CronetBidirectionalWrapper)
             }
@@ -471,7 +511,8 @@ class CronetRelayStreamTransport(
             connectTimeoutFuture = timeoutScheduler.schedule(
                 {
                     if (!responseStarted.get() && finishOnce.compareAndSet(false, true)) {
-                        markTerminated()
+                        // Do not releaseEngine here: s.cancel() triggers onCanceled which releases safely.
+                        markTerminated(releaseEngine = false)
                         runCatching { s.cancel() }
                         listener.onFailure(this, IOException("Cronet stream connect timed out after $connectTimeoutMillis ms"))
                     }
@@ -530,14 +571,16 @@ class CronetRelayStreamTransport(
             }
         }
 
-        private fun markTerminated() {
+        private fun markTerminated(releaseEngine: Boolean) {
             synchronized(sendLock) {
                 terminated = true
                 outbound.clear()
                 queuedByteCount.set(0L)
                 sendLock.notifyAll()
             }
-            releaseEngineOnce()
+            if (releaseEngine) {
+                warmupExecutor.execute { releaseEngineOnce() }
+            }
         }
 
         private fun pumpWriteLocked() {
@@ -565,15 +608,17 @@ class CronetRelayStreamTransport(
                 inFlightWrite = false
                 terminated = true
                 sendLock.notifyAll()
+                runCatching { stream.cancel() }
                 if (finishOnce.compareAndSet(false, true)) {
                     listener.onFailure(this, err)
                 }
-                releaseEngineOnce()
             }
         }
     }
 
     companion object {
+        private const val TAG = "CronetRelayStream"
+        private const val MAX_SHUTDOWN_RETRIES = 10
         private const val GMS_PROVIDER_NAME = "Google-Play-Services-Cronet-Provider"
         private const val MAX_UNARY_BODY_BYTES = 256 * 1024
         private const val MAX_ERROR_BODY_BYTES = 4096

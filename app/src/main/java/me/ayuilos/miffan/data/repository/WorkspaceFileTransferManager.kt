@@ -6,6 +6,7 @@ import android.provider.DocumentsContract
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -343,10 +344,8 @@ class WorkspaceFileTransferManager(
                     buffered.flush()
                 }
             }
-            if (targetFile.exists() && !part.renameTo(targetFile)) {
+            if (!part.renameTo(targetFile)) {
                 targetFile.delete()
-                check(part.renameTo(targetFile)) { "Unable to finalize cached file: ${targetFile.name}" }
-            } else if (!targetFile.exists()) {
                 check(part.renameTo(targetFile)) { "Unable to finalize cached file: ${targetFile.name}" }
             }
             return targetFile
@@ -408,7 +407,8 @@ class WorkspaceFileTransferManager(
         }
 
         val rateTracker = SlidingRateTracker()
-        val job = appScope.launch(ioDispatcher) {
+        lateinit var job: Job
+        job = appScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
             var lastUiPublishNanos = 0L
             var lastChannel = initial.channel
             var lastRelayMedia = initial.relayMedia
@@ -502,10 +502,11 @@ class WorkspaceFileTransferManager(
                     }
                 }
             } finally {
-                activeJobs.remove(transferId)
+                activeJobs.remove(transferId, job)
             }
         }
         activeJobs[transferId] = job
+        job.start()
         return transferId
     }
 

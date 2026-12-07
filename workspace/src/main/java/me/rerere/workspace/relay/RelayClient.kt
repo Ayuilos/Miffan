@@ -524,12 +524,14 @@ class RelayClient(
         signer: RelayDeviceSigner,
         networkKey: String,
         timeoutMillis: Long = 15_000L,
+        onCancelRegister: (((() -> Unit)?) -> Unit)? = null,
     ): P2pNegotiationResult = openP2pTunnelInternal(
         endpoint = endpoint,
         hostId = hostId,
         signer = signer,
         networkKey = networkKey,
         timeoutMillis = timeoutMillis,
+        onCancelRegister = onCancelRegister,
     )
 
     /** A JSch socket factory whose sockets are relay sessions; the host and port JSch passes are ignored. */

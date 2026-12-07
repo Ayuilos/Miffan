@@ -816,14 +816,24 @@ class RemoteScreenRepository(
                 datagramPath = relayedAttempt.datagramPath
                 return@openLeasedRemote relayedAttempt.session
             }
+            // Release any speculative ch=media-dgram session immediately before opening ch=media so
+            // fallback does not hold 3 simultaneous relay sessions against sessionsPerHost.
+            earlyDgram?.close()
 
-            // Through a relay without UDP stream, a computer with cua-driver shows still pictures.
-            if (relayed && (stream.snapshot || windows)) {
+            val usesRelayInfrastructure = relayed || p2pQuic != null
+
+            // Through a relay (or host-level P2P QUIC) without UDP stream, a computer with cua-driver shows still pictures.
+            if (usesRelayInfrastructure && (stream.snapshot || windows)) {
                 val probed = getProbed()
                 if (probed?.cua?.ok == true) {
-                    val media = runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) { takeRelayMedia() }
-                    relayMediaKbps = (media.route as? RemoteRoute.Relay)?.socket?.ready?.pace?.kbps
-                    (media.route as? RemoteRoute.P2pQuic)?.let { activeP2p ->
+                    val media = if (p2pQuic != null) {
+                        null
+                    } else {
+                        runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) { takeRelayMedia() }
+                    }
+                    val snapshotSession = media ?: ssh
+                    relayMediaKbps = (snapshotSession.route as? RemoteRoute.Relay)?.socket?.ready?.pace?.kbps
+                    (snapshotSession.route as? RemoteRoute.P2pQuic)?.let { activeP2p ->
                         if (datagramPath == null) {
                             datagramPath = kotlinx.coroutines.flow.MutableStateFlow<RelayDatagramPath>(
                                 RelayDatagramPath.P2pDirect(activeP2p.tunnel.peerAddress, activeP2p.tunnel.rttMillis),
@@ -831,17 +841,20 @@ class RemoteScreenRepository(
                         }
                     }
                     return@openLeasedRemote try {
-                        openSnapshot(media, host.name, sink, windows, detected == RemoteScreenPlatform.MACOS, stream.quality.snapshotQuality())
-                    } catch (error: Throwable) { media.close(); throw error }
+                        openSnapshot(snapshotSession, host.name, sink, windows, detected == RemoteScreenPlatform.MACOS, stream.quality.snapshotQuality())
+                    } catch (error: Throwable) {
+                        media?.close()
+                        throw error
+                    }
                 }
             }
-            if (windows && relayed) {
+            if (windows && usesRelayInfrastructure) {
                 if (relayedAttempt == null || relayedAttempt.fallback?.reason == RemoteStreamFallbackReason.RELAY) {
                     throw RemoteScreenUnavailableException(RemoteScreenProblem.RELAY_STREAM_ONLY)
                 }
                 throw windowsStreamUnavailable(relayedAttempt.fallback)
             }
-            val attempt = relayedAttempt ?: if (relayed) {
+            val attempt = relayedAttempt ?: if (usesRelayInfrastructure) {
                 StreamOpenResult(fallback = RemoteStreamFallback(RemoteStreamFallbackReason.RELAY).takeIf { streamRequested })
             } else runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) {
                 attemptRemoteStream(streamRequested) {

@@ -55,6 +55,11 @@ export interface BudgetPort {
   registerIp(ip: string): Promise<{ ok: true } | { ok: false; retryAfter: number }>;
 }
 
+export interface DgramRegisterOptions {
+  /** When true (`ch=p2p`), only 0xFD/0xFC reflexive observation is permitted; no relay forwarding or 0xFF echo. */
+  reflexOnly?: boolean;
+}
+
 export interface DgramPlatform extends DgramCapability {
   register(
     sid: string,
@@ -62,6 +67,7 @@ export interface DgramPlatform extends DgramCapability {
     hostToken: Uint8Array,
     onForward: (role: "c" | "h", bytes: number) => boolean,
     onKeepalive?: (role: "c" | "h") => void,
+    opts?: DgramRegisterOptions,
   ): void;
   unregister(sid: string): void;
 }
@@ -225,7 +231,7 @@ export class Engine {
   }
 
   private allowanceFor(ch: Channel): number {
-    return ch === "control" ? this.allowances.control : this.allowances.media;
+    return meterChannel(ch) === "control" ? this.allowances.control : this.allowances.media;
   }
 
   private capabilities() {
@@ -387,6 +393,7 @@ export class Engine {
       p: { b: 0, m: 0, lm: 0, d: this.dayStr(now), o: 1 },
     };
     const res = rc.accept(["c", `c:${sid}`], att, () => {});
+    if (res.status >= 400) return res;
     this.countRequest();
     try {
       const openMsg: Record<string, unknown> = {
@@ -418,33 +425,37 @@ export class Engine {
       return reject("bad_request", undefined, 404);
     }
     let udpReady: { port: number; host?: string; token: string } | undefined;
+    let registerUdp: (() => void) | undefined;
     if (ca.ch === "media-dgram") {
       const ct = ca.ct ? b64uDecode(ca.ct) : null;
       const ht = ca.ht ? b64uDecode(ca.ht) : null;
       if (!ct || !ht || !this.p.dgram || this.p.dgram.mode !== "udp") {
         return reject("dgram_disabled", undefined, 403);
       }
-      this.p.dgram.register(
-        route.sid,
-        ct,
-        ht,
-        (role, bytes) => this.onUdpForward(route.sid, role, bytes),
-        (role) => this.onUdpKeepalive(route.sid, role),
-      );
+      const dgram = this.p.dgram;
+      registerUdp = () =>
+        dgram.register(
+          route.sid,
+          ct,
+          ht,
+          (role, bytes) => this.onUdpForward(route.sid, role, bytes),
+          (role) => this.onUdpKeepalive(route.sid, role),
+        );
       udpReady = {
-        port: this.p.dgram.port,
-        ...(this.p.dgram.host ? { host: this.p.dgram.host } : {}),
+        port: dgram.port,
+        ...(dgram.host ? { host: dgram.host } : {}),
         token: ca.ct!,
       };
     } else if (ca.ch === "p2p" && ca.ct && ca.ht && this.p.dgram?.mode === "udp") {
       const ct = b64uDecode(ca.ct);
       const ht = b64uDecode(ca.ht);
       if (ct && ht) {
+        const dgram = this.p.dgram;
         // `ch=p2p` uses the relay UDP port strictly for 0xFD/0xFC reflexive observation (no relay media forwarding).
-        this.p.dgram.register(route.sid, ct, ht, () => false);
+        registerUdp = () => dgram.register(route.sid, ct, ht, () => false, undefined, { reflexOnly: true });
         udpReady = {
-          port: this.p.dgram.port,
-          ...(this.p.dgram.host ? { host: this.p.dgram.host } : {}),
+          port: dgram.port,
+          ...(dgram.host ? { host: dgram.host } : {}),
           token: ca.ct,
         };
       }
@@ -461,6 +472,8 @@ export class Engine {
       p: { b: 0, m: 0, lm: 0, d: this.dayStr(now), o: 1 },
     };
     const res = rc.accept(["h", `h:${route.sid}`], att, () => {});
+    if (res.status >= 400) return res;
+    registerUdp?.();
     this.countRequest();
     client.setAtt({ ...ca, ct: undefined, ht: undefined, paired: true, lb: now });
     client.send(
@@ -654,6 +667,7 @@ export class Engine {
     }
     const peer = this.peerOf(a);
     if (!peer) {
+      this.p.dgram?.unregister(a.sid);
       this.shut(s, CLOSE_CODE.peer_closed, "peer_closed");
       return;
     }
@@ -943,11 +957,29 @@ export class Engine {
       }
     }
     if (!pendingIsEmpty(this.pend) && now >= this.flushDeadline()) await this.flush();
+    else if (
+      this.budgetEnabled() &&
+      this.hasLiveMediaSessions() &&
+      (!this.budgetCache || this.budgetCache.day !== utcDay(now) || now - this.budgetCache.at >= LIMITS.budgetCacheMs)
+    ) {
+      await this.budgetFresh();
+      this.enforce();
+    }
     // The floor keeps a deadline that cannot be cleared (a socket that failed to close) from re-arming in a tight loop.
     this.reschedule(1000);
   }
 
+  private hasLiveMediaSessions(): boolean {
+    return this.live("c").some((s) => {
+      const a = s.att();
+      return a.role === "c" && a.paired && meterChannel(a.ch) === "media";
+    });
+  }
+
   private idleDeadline(a: SessAtt): number | null {
+    if (a.ch === "p2p") {
+      return a.at + LIMITS.p2pMaxLifetimeMs;
+    }
     const idleMs = this.cfg.policy.limits.idleTimeoutS * 1000;
     if (idleMs <= 0) return null;
     const peer = this.peerOf(a)?.att();
@@ -977,6 +1009,9 @@ export class Engine {
       }
     }
     if (!pendingIsEmpty(this.pend)) next = Math.min(next, Math.max(this.flushDeadline(), now));
+    else if (this.budgetEnabled() && this.hasLiveMediaSessions()) {
+      next = Math.min(next, now + LIMITS.flushMs);
+    }
     this.p.setAlarm(next === Infinity ? null : Math.max(next, now + minDelayMs));
   }
 

@@ -434,4 +434,72 @@ class WorkspaceFileTransferManagerTest {
         assertEquals(null, me.ayuilos.miffan.workspaceNotificationDestination(null, "FILES", "", null, null))
         assertEquals(null, me.ayuilos.miffan.workspaceNotificationDestination("  ", "FILES", "", null, null))
     }
+
+    @Test
+    fun `concurrent exportToCache commits atomically without leaving part files`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val tempDir = java.nio.file.Files.createTempDirectory("miffan-cache-test").toFile()
+        try {
+            val target = File(tempDir, "shared.bin")
+            val context = mockk<Context>(relaxed = true)
+            val repository = mockk<WorkspaceRepository>()
+            coEvery {
+                repository.exportFile(
+                    id = any(),
+                    area = any(),
+                    path = any(),
+                    outputStream = any(),
+                    scopeId = any(),
+                    expectedSizeBytes = any(),
+                    onProgress = any(),
+                )
+            } answers {
+                val out = arg<OutputStream>(3)
+                out.write("payload-bytes".toByteArray())
+                out.flush()
+            }
+
+            val manager = WorkspaceFileTransferManager(
+                context = context,
+                repository = repository,
+                appScope = this,
+                ioDispatcher = dispatcher,
+                mainDispatcher = dispatcher,
+                openUriOutput = { ByteArrayOutputStream() },
+                deleteUri = {},
+                startService = {},
+                notifyResult = {},
+            )
+
+            val id1 = manager.exportToCache(
+                workspaceId = "ws-1",
+                area = WorkspaceStorageArea.FILES,
+                path = "shared.bin",
+                fileName = "shared.bin",
+                expectedSizeBytes = 13L,
+                targetFile = target,
+                isRemote = true,
+            )
+            val id2 = manager.exportToCache(
+                workspaceId = "ws-1",
+                area = WorkspaceStorageArea.FILES,
+                path = "shared.bin",
+                fileName = "shared.bin",
+                expectedSizeBytes = 13L,
+                targetFile = target,
+                isRemote = true,
+            )
+            advanceUntilIdle()
+
+            val t1 = manager.transfers.value.single { it.id == id1 }
+            val t2 = manager.transfers.value.single { it.id == id2 }
+            assertEquals(WorkspaceTransferStatus.COMPLETED, t1.status)
+            assertEquals(WorkspaceTransferStatus.COMPLETED, t2.status)
+            assertEquals("payload-bytes", target.readText())
+            val lingeringParts = tempDir.listFiles()?.filter { it.name.endsWith(".part") }.orEmpty()
+            assertEquals(emptyList<File>(), lingeringParts)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

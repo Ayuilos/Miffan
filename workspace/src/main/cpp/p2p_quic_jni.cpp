@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <android/log.h>
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <netinet/in.h>
+#include <new>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
@@ -207,6 +209,11 @@ struct ByteRing {
         return n;
     }
 
+    void clear() {
+        head_ = 0;
+        count_ = 0;
+    }
+
 private:
     size_t cap_;
     std::vector<uint8_t> buf_;
@@ -227,6 +234,8 @@ struct StreamState {
     bool txClosed = false;
     bool txConcluded = false;
     bool closedByLocal = false;
+    bool hasLocalCloseTime = false;
+    std::chrono::steady_clock::time_point localCloseTime{};
     bool failed = false;
 };
 
@@ -234,6 +243,7 @@ struct PendingOpen {
     std::mutex mu;
     std::condition_variable cv;
     bool done = false;
+    bool cancelled = false;
     int64_t streamId = -1;
 };
 
@@ -253,6 +263,8 @@ struct QuicHandle {
 
     std::mutex mu;
     std::condition_variable cv;
+    bool connecting = false;
+    int activeDatagramOps = 0;
     bool connected = false;
     bool connDead = false;
     bool shutdownRequested = false;
@@ -342,25 +354,53 @@ struct QuicHandle {
 
             // 1. Handle stream open requests.
             for (auto &op : opensToProcess) {
-                SSL *stSsl = SSL_new_stream(conn, 0);
-                int64_t assignedId = -1;
-                if (stSsl != nullptr) {
-                    auto st = std::make_shared<StreamState>();
-                    st->ssl = stSsl;
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        assignedId = nextStreamId++;
-                        st->id = assignedId;
-                        streams[assignedId] = st;
-                    }
-                    activeStreams.push_back(st);
-                } else {
-                    logError("SSL_new_stream failed");
-                }
                 {
                     std::lock_guard<std::mutex> olk(op->mu);
-                    op->done = true;
-                    op->streamId = assignedId;
+                    if (op->cancelled) {
+                        op->done = true;
+                        op->streamId = -1;
+                        continue;
+                    }
+                }
+                SSL *stSsl = SSL_new_stream(conn, 0);
+                if (stSsl == nullptr) {
+                    logError("SSL_new_stream failed");
+                    {
+                        std::lock_guard<std::mutex> olk(op->mu);
+                        op->done = true;
+                        op->streamId = -1;
+                    }
+                    op->cv.notify_all();
+                    continue;
+                }
+                bool cancelledNow = false;
+                int64_t assignedId = -1;
+                std::shared_ptr<StreamState> st;
+                {
+                    std::lock_guard<std::mutex> olk(op->mu);
+                    if (op->cancelled) {
+                        cancelledNow = true;
+                        op->done = true;
+                        op->streamId = -1;
+                    } else {
+                        st = std::make_shared<StreamState>();
+                        st->ssl = stSsl;
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            assignedId = nextStreamId++;
+                            st->id = assignedId;
+                            streams[assignedId] = st;
+                        }
+                        op->done = true;
+                        op->streamId = assignedId;
+                    }
+                }
+                if (cancelledNow) {
+                    SSL_STREAM_RESET_ARGS rargs{0};
+                    (void)SSL_stream_reset(stSsl, &rargs, sizeof(rargs));
+                    SSL_free(stSsl);
+                } else {
+                    activeStreams.push_back(st);
                 }
                 op->cv.notify_all();
             }
@@ -390,7 +430,11 @@ struct QuicHandle {
                 if (st) {
                     std::lock_guard<std::mutex> slk(st->mu);
                     st->txClosed = true;
-                    st->closedByLocal = true;
+                    if (!st->closedByLocal) {
+                        st->closedByLocal = true;
+                        st->hasLocalCloseTime = true;
+                        st->localCloseTime = std::chrono::steady_clock::now();
+                    }
                     st->cv.notify_all();
                 }
             }
@@ -404,11 +448,17 @@ struct QuicHandle {
                     size_t chunkLen = 0;
                     bool wantConclude = false;
                     bool localClosed = false;
+                    bool failed = false;
+                    bool hasCloseTime = false;
+                    std::chrono::steady_clock::time_point closeTime{};
                     {
                         std::lock_guard<std::mutex> slk(st->mu);
                         chunkLen = st->txRing.peek(ioScratch.data(), ioScratch.size());
                         wantConclude = st->txClosed && !st->txConcluded && st->txRing.empty();
                         localClosed = st->closedByLocal;
+                        failed = st->failed;
+                        hasCloseTime = st->hasLocalCloseTime;
+                        closeTime = st->localCloseTime;
                     }
 
                     if (chunkLen > 0) {
@@ -425,6 +475,19 @@ struct QuicHandle {
                         }
                         int sslErr = SSL_get_error(st->ssl, wr);
                         if (sslErr == SSL_ERROR_WANT_WRITE || sslErr == SSL_ERROR_WANT_READ) {
+                            if (localClosed && hasCloseTime &&
+                                (std::chrono::steady_clock::now() - closeTime >= std::chrono::seconds(5))) {
+                                SSL_STREAM_RESET_ARGS rargs{0};
+                                (void)SSL_stream_reset(st->ssl, &rargs, sizeof(rargs));
+                                {
+                                    std::lock_guard<std::mutex> slk(st->mu);
+                                    st->txRing.clear();
+                                    st->failed = true;
+                                    st->rxEof = true;
+                                }
+                                st->cv.notify_all();
+                                anyProgress = true;
+                            }
                             break;
                         }
                         {
@@ -438,14 +501,26 @@ struct QuicHandle {
 
                     if (wantConclude) {
                         int rc = SSL_stream_conclude(st->ssl, 0);
-                        (void)rc;
-                        {
-                            std::lock_guard<std::mutex> slk(st->mu);
-                            st->txConcluded = true;
+                        if (rc == 1) {
+                            {
+                                std::lock_guard<std::mutex> slk(st->mu);
+                                st->txConcluded = true;
+                            }
+                            anyProgress = true;
+                        } else if (localClosed && hasCloseTime &&
+                                   (std::chrono::steady_clock::now() - closeTime >= std::chrono::seconds(5))) {
+                            SSL_STREAM_RESET_ARGS rargs{0};
+                            (void)SSL_stream_reset(st->ssl, &rargs, sizeof(rargs));
+                            {
+                                std::lock_guard<std::mutex> slk(st->mu);
+                                st->failed = true;
+                                st->rxEof = true;
+                            }
+                            st->cv.notify_all();
+                            anyProgress = true;
                         }
-                        anyProgress = true;
                     }
-                    if (localClosed && !wantConclude && st->failed) {
+                    if (localClosed && !wantConclude && failed) {
                         SSL_STREAM_RESET_ARGS rargs{0};
                         int rc = SSL_stream_reset(st->ssl, &rargs, sizeof(rargs));
                         (void)rc;
@@ -544,7 +619,7 @@ struct QuicHandle {
 
             struct pollfd pfds[2];
             pfds[0].fd = udpFd;
-            pfds[0].events = POLLIN;
+            pfds[0].events = static_cast<short>(POLLIN | (SSL_net_write_desired(conn) == 1 ? POLLOUT : 0));
             pfds[0].revents = 0;
             pfds[1].fd = wakePipe[0];
             pfds[1].events = POLLIN;
@@ -578,6 +653,7 @@ struct QuicHandle {
             SSL_SHUTDOWN_EX_ARGS args{0, "closed"};
             int sr = SSL_shutdown_ex(conn, SSL_SHUTDOWN_FLAG_RAPID | SSL_SHUTDOWN_FLAG_NO_BLOCK, &args, sizeof(args));
             (void)sr;
+            (void)SSL_handle_events(conn);
             SSL_free(conn);
             conn = nullptr;
         }
@@ -639,6 +715,52 @@ std::shared_ptr<QuicHandle> getHandle(jlong id) {
     return it->second;
 }
 
+void requestLocalStreamClose(const std::shared_ptr<QuicHandle> &h, int64_t streamId) {
+    std::shared_ptr<StreamState> st;
+    {
+        std::lock_guard<std::mutex> lk(h->mu);
+        auto it = h->streams.find(streamId);
+        if (it != h->streams.end()) {
+            st = it->second;
+        }
+        h->pendingCloses.push_back(streamId);
+    }
+    if (st) {
+        {
+            std::lock_guard<std::mutex> slk(st->mu);
+            st->txClosed = true;
+            if (!st->closedByLocal) {
+                st->closedByLocal = true;
+                st->hasLocalCloseTime = true;
+                st->localCloseTime = std::chrono::steady_clock::now();
+            }
+            st->rxEof = true;
+        }
+        st->cv.notify_all();
+    }
+    h->wakeReactor();
+}
+
+struct DatagramOpGuard {
+    std::shared_ptr<QuicHandle> h;
+    bool active = false;
+    explicit DatagramOpGuard(std::shared_ptr<QuicHandle> handle) : h(std::move(handle)) {
+        std::lock_guard<std::mutex> lk(h->mu);
+        if (!h->connecting && !h->reactorStarted && !h->shutdownRequested) {
+            h->activeDatagramOps++;
+            active = true;
+        }
+    }
+    ~DatagramOpGuard() {
+        if (!active) return;
+        {
+            std::lock_guard<std::mutex> lk(h->mu);
+            h->activeDatagramOps--;
+        }
+        h->cv.notify_all();
+    }
+};
+
 }  // namespace
 
 extern "C" {
@@ -648,7 +770,7 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeCreate(JNIEnv *, jclass) {
     auto h = std::make_shared<QuicHandle>();
 
     // Dual-stack AF_INET6 socket with IPV6_V6ONLY=0 so a single local port handles IPv4 and IPv6.
-    int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     bool isV6 = true;
     if (fd >= 0) {
         int off = 0;
@@ -658,7 +780,7 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeCreate(JNIEnv *, jclass) {
         }
     }
     if (fd < 0) {
-        fd = socket(AF_INET, SOCK_DGRAM, 0);
+        fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
         isV6 = false;
     }
     if (fd < 0) {
@@ -701,8 +823,8 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeCreate(JNIEnv *, jclass) {
         ? ntohs(reinterpret_cast<struct sockaddr_in6 *>(&bound)->sin6_port)
         : ntohs(reinterpret_cast<struct sockaddr_in *>(&bound)->sin_port);
 
-    if (pipe(h->wakePipe) != 0 || !setNonBlocking(h->wakePipe[0]) || !setNonBlocking(h->wakePipe[1])) {
-        logError("pipe failed");
+    if (pipe2(h->wakePipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        logError("pipe2 failed");
         close(fd);
         return 0;
     }
@@ -743,10 +865,8 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeSendDatagram(
         JNIEnv *env, jclass, jlong handle, jbyteArray data, jint length, jstring ipStr, jint port) {
     auto h = getHandle(handle);
     if (!h || !data || !ipStr || length <= 0 || port <= 0 || port > 65535) return JNI_FALSE;
-    {
-        std::lock_guard<std::mutex> lk(h->mu);
-        if (h->reactorStarted || h->shutdownRequested) return JNI_FALSE;
-    }
+    DatagramOpGuard guard(h);
+    if (!guard.active) return JNI_FALSE;
 
     const char *ipChars = env->GetStringUTFChars(ipStr, nullptr);
     if (!ipChars) return JNI_FALSE;
@@ -764,10 +884,21 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeSendDatagram(
 
     jsize arrLen = env->GetArrayLength(data);
     if (length > arrLen) return JNI_FALSE;
-    std::vector<jbyte> buf(static_cast<size_t>(length));
-    env->GetByteArrayRegion(data, 0, length, buf.data());
+    jbyte stackBuf[2048];
+    std::vector<jbyte> heapBuf;
+    jbyte *ptr = stackBuf;
+    if (length > static_cast<jint>(sizeof(stackBuf))) {
+        try {
+            heapBuf.resize(static_cast<size_t>(length));
+        } catch (const std::bad_alloc &) {
+            return JNI_FALSE;
+        }
+        ptr = heapBuf.data();
+    }
+    env->GetByteArrayRegion(data, 0, length, ptr);
+    if (env->ExceptionCheck()) return JNI_FALSE;
 
-    ssize_t sent = sendto(h->udpFd, buf.data(), static_cast<size_t>(length), 0,
+    ssize_t sent = sendto(h->udpFd, ptr, static_cast<size_t>(length), 0,
                           reinterpret_cast<struct sockaddr *>(&dst), dstLen);
     return sent == static_cast<ssize_t>(length) ? JNI_TRUE : JNI_FALSE;
 }
@@ -778,10 +909,9 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeRecvDatagram(
         jobjectArray outSender, jintArray outPort) {
     auto h = getHandle(handle);
     if (!h || !outBuf || !outSender || !outPort) return -1;
-    {
-        std::lock_guard<std::mutex> lk(h->mu);
-        if (h->reactorStarted || h->shutdownRequested) return -1;
-    }
+    if (env->GetArrayLength(outSender) < 1 || env->GetArrayLength(outPort) < 1) return -1;
+    DatagramOpGuard guard(h);
+    if (!guard.active) return -1;
 
     struct pollfd pfds[2];
     pfds[0].fd = h->udpFd;
@@ -799,10 +929,21 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeRecvDatagram(
 
     jsize cap = env->GetArrayLength(outBuf);
     if (cap <= 0) return -1;
-    std::vector<uint8_t> tmp(static_cast<size_t>(cap));
+    uint8_t stackBuf[2048];
+    std::vector<uint8_t> heapBuf;
+    uint8_t *tmpPtr = stackBuf;
+    size_t tmpLen = static_cast<size_t>(cap);
+    if (tmpLen > sizeof(stackBuf)) {
+        try {
+            heapBuf.resize(tmpLen);
+        } catch (const std::bad_alloc &) {
+            return -1;
+        }
+        tmpPtr = heapBuf.data();
+    }
     struct sockaddr_storage src{};
     socklen_t srcLen = sizeof(src);
-    ssize_t n = recvfrom(h->udpFd, tmp.data(), tmp.size(), 0,
+    ssize_t n = recvfrom(h->udpFd, tmpPtr, tmpLen, 0,
                          reinterpret_cast<struct sockaddr *>(&src), &srcLen);
     if (n < 0) {
         return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
@@ -828,11 +969,15 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeRecvDatagram(
         return 0;
     }
 
-    env->SetByteArrayRegion(outBuf, 0, static_cast<jsize>(n), reinterpret_cast<const jbyte *>(tmp.data()));
+    env->SetByteArrayRegion(outBuf, 0, static_cast<jsize>(n), reinterpret_cast<const jbyte *>(tmpPtr));
+    if (env->ExceptionCheck()) return -1;
     jstring senderStr = env->NewStringUTF(ipBuf);
+    if (!senderStr || env->ExceptionCheck()) return -1;
     env->SetObjectArrayElement(outSender, 0, senderStr);
     env->DeleteLocalRef(senderStr);
+    if (env->ExceptionCheck()) return -1;
     env->SetIntArrayRegion(outPort, 0, 1, &senderPort);
+    if (env->ExceptionCheck()) return -1;
     return static_cast<jint>(n);
 }
 
@@ -849,11 +994,24 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeConnectQuic(
     }
     {
         std::lock_guard<std::mutex> lk(h->mu);
-        if (h->reactorStarted || h->shutdownRequested) return JNI_FALSE;
+        if (h->connecting || h->reactorStarted || h->shutdownRequested || h->activeDatagramOps > 0) {
+            return JNI_FALSE;
+        }
+        h->connecting = true;
     }
+    struct ConnectingReset {
+        std::shared_ptr<QuicHandle> handle;
+        bool armed = true;
+        ~ConnectingReset() {
+            if (!armed) return;
+            std::lock_guard<std::mutex> lk(handle->mu);
+            handle->connecting = false;
+        }
+    } connectingGuard{h};
 
     unsigned char expectedHash[32];
     env->GetByteArrayRegion(expectedHostCertSha256, 0, 32, reinterpret_cast<jbyte *>(expectedHash));
+    if (env->ExceptionCheck()) return JNI_FALSE;
 
     const char *ipChars = env->GetStringUTFChars(peerIpStr, nullptr);
     if (!ipChars) return JNI_FALSE;
@@ -936,7 +1094,7 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeConnectQuic(
 
             struct pollfd pfds[2];
             pfds[0].fd = h->udpFd;
-            pfds[0].events = POLLIN;
+            pfds[0].events = static_cast<short>(POLLIN | (SSL_net_write_desired(conn) == 1 ? POLLOUT : 0));
             pfds[0].revents = 0;
             pfds[1].fd = h->wakePipe[0];
             pfds[1].events = POLLIN;
@@ -989,6 +1147,8 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeConnectQuic(
 
     {
         std::lock_guard<std::mutex> lk(h->mu);
+        h->connecting = false;
+        connectingGuard.armed = false;
         if (h->shutdownRequested) {
             SSL_free(conn);
             SSL_CTX_free(ctx);
@@ -1019,9 +1179,28 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeOpenStream(
     }
     h->wakeReactor();
 
-    std::unique_lock<std::mutex> olk(req->mu);
-    auto dur = std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 5000);
-    if (!req->cv.wait_for(olk, dur, [&]() { return req->done; })) {
+    int64_t orphanStreamId = -1;
+    bool timedOut = false;
+    {
+        std::unique_lock<std::mutex> olk(req->mu);
+        auto dur = std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 5000);
+        if (!req->cv.wait_for(olk, dur, [&]() { return req->done; })) {
+            timedOut = true;
+            if (req->done && req->streamId > 0) {
+                orphanStreamId = req->streamId;
+            } else {
+                req->cancelled = true;
+            }
+        }
+    }
+    if (timedOut) {
+        if (orphanStreamId > 0) {
+            requestLocalStreamClose(h, orphanStreamId);
+        } else {
+            std::lock_guard<std::mutex> lk(h->mu);
+            auto &q = h->pendingOpens;
+            q.erase(std::remove(q.begin(), q.end(), req), q.end());
+        }
         return -1;
     }
     return static_cast<jlong>(req->streamId);
@@ -1034,7 +1213,7 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeStreamRead(
     if (!h || !buf || off < 0 || len < 0) return -1;
     if (len == 0) return 0;
     jsize arrLen = env->GetArrayLength(buf);
-    if (off + len > arrLen) return -1;
+    if (off > arrLen || len > arrLen - off) return -1;
 
     std::shared_ptr<StreamState> st;
     {
@@ -1046,10 +1225,14 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeStreamRead(
 
     uint8_t stackBuf[kStackChunkSize];
     std::vector<uint8_t> heapBuf;
-    size_t maxCopy = static_cast<size_t>(len);
+    size_t maxCopy = std::min<size_t>(static_cast<size_t>(len), kRxRingCap);
     uint8_t *dst = stackBuf;
     if (maxCopy > kStackChunkSize) {
-        heapBuf.resize(maxCopy);
+        try {
+            heapBuf.resize(maxCopy);
+        } catch (const std::bad_alloc &) {
+            return -1;
+        }
         dst = heapBuf.data();
     }
 
@@ -1082,6 +1265,7 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeStreamRead(
         h->wakeReactor();
     }
     env->SetByteArrayRegion(buf, off, static_cast<jsize>(taken), reinterpret_cast<const jbyte *>(dst));
+    if (env->ExceptionCheck()) return -1;
     return static_cast<jint>(taken);
 }
 
@@ -1092,7 +1276,7 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeStreamWrite(
     if (!h || !buf || off < 0 || len < 0) return JNI_FALSE;
     if (len == 0) return JNI_TRUE;
     jsize arrLen = env->GetArrayLength(buf);
-    if (off + len > arrLen) return JNI_FALSE;
+    if (off > arrLen || len > arrLen - off) return JNI_FALSE;
 
     std::shared_ptr<StreamState> st;
     {
@@ -1110,6 +1294,7 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeStreamWrite(
         size_t slice = std::min(remaining, kStackChunkSize);
         env->GetByteArrayRegion(buf, static_cast<jsize>(srcOffset), static_cast<jsize>(slice),
                                 reinterpret_cast<jbyte *>(stackBuf));
+        if (env->ExceptionCheck()) return JNI_FALSE;
         size_t pos = 0;
         while (pos < slice) {
             {
@@ -1135,25 +1320,7 @@ Java_me_rerere_workspace_relay_NativeP2pQuicJni_nativeStreamClose(
         JNIEnv *, jclass, jlong handle, jlong streamId) {
     auto h = getHandle(handle);
     if (!h) return;
-    std::shared_ptr<StreamState> st;
-    {
-        std::lock_guard<std::mutex> lk(h->mu);
-        auto it = h->streams.find(static_cast<int64_t>(streamId));
-        if (it != h->streams.end()) {
-            st = it->second;
-        }
-        h->pendingCloses.push_back(static_cast<int64_t>(streamId));
-    }
-    if (st) {
-        {
-            std::lock_guard<std::mutex> slk(st->mu);
-            st->txClosed = true;
-            st->closedByLocal = true;
-            st->rxEof = true;
-        }
-        st->cv.notify_all();
-    }
-    h->wakeReactor();
+    requestLocalStreamClose(h, static_cast<int64_t>(streamId));
 }
 
 JNIEXPORT jboolean JNICALL

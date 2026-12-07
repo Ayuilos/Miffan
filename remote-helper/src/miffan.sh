@@ -26,7 +26,7 @@
 #   miffan window probe|list|focus|resize|shots|serve|locate|authorize|install-extension|uninstall-extension|revoke
 #                           one window of a Linux desktop on the phone (niri, KDE, GNOME, X11), video and input
 
-MIFFAN_HELPER_VERSION=56
+MIFFAN_HELPER_VERSION=57
 MIFFAN_CUA_MIN_VERSION=0.34.0
 
 set -u
@@ -235,20 +235,34 @@ mac_shortcut_mcp_talk() {
 }
 
 mac_shortcut_mcp() {
-    ms_dir=$(mktemp -d "${TMPDIR:-/tmp}/miffan-hotkey.XXXXXX") || return 1
-    ms_fifo="$ms_dir/in"
-    ms_errfile="$ms_dir/err"
-    if ! mkfifo "$ms_fifo" 2>/dev/null; then
-        rm -rf "$ms_dir"
-        return 1
-    fi
-    "$1" mcp < "$ms_fifo" 2>"$ms_errfile" | mac_shortcut_mcp_talk "$ms_fifo" "$2"
-    ms_rc=$?
-    if [ "$ms_rc" -ne 0 ] && [ -s "$ms_errfile" ]; then
-        cat "$ms_errfile" >&2
-    fi
-    rm -rf "$ms_dir"
-    return "$ms_rc"
+    (
+        ms_dir=$(mktemp -d "${TMPDIR:-/tmp}/miffan-hotkey.XXXXXX") || exit 1
+        ms_pid=""
+        trap 'if [ -n "${ms_pid:-}" ]; then kill "$ms_pid" 2>/dev/null || true; fi; rm -rf "$ms_dir"' EXIT INT TERM HUP
+        ms_fifo="$ms_dir/in"
+        ms_out="$ms_dir/out"
+        ms_errfile="$ms_dir/err"
+        if ! mkfifo "$ms_fifo" "$ms_out" 2>/dev/null; then
+            exit 1
+        fi
+        # Hold the request FIFO open read-write so the background child's `< "$ms_fifo"` never blocks
+        # before opening `> "$ms_out"`, while keeping `"$ms_out"` single-writer for clean EOF on crash.
+        exec 3<>"$ms_fifo"
+        "$1" mcp < "$ms_fifo" > "$ms_out" 2>"$ms_errfile" &
+        ms_pid=$!
+        mac_shortcut_mcp_talk "$ms_fifo" "$2" < "$ms_out"
+        ms_rc=$?
+        exec 3>&- 2>/dev/null || true
+        if [ -n "$ms_pid" ]; then
+            kill "$ms_pid" 2>/dev/null || true
+            wait "$ms_pid" 2>/dev/null || true
+            ms_pid=""
+        fi
+        if [ "$ms_rc" -ne 0 ] && [ -s "$ms_errfile" ]; then
+            cat "$ms_errfile" >&2
+        fi
+        exit "$ms_rc"
+    )
 }
 
 mac_mission_control() {

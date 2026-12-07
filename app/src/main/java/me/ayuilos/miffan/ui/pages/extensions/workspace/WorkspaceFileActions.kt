@@ -34,10 +34,8 @@ internal suspend fun WorkspaceRepository.exportArtifactToCache(
                 buffered.flush()
             }
         }
-        if (file.exists() && !part.renameTo(file)) {
+        if (!part.renameTo(file)) {
             file.delete()
-            check(part.renameTo(file)) { "Unable to finalize preview cache file" }
-        } else if (!file.exists()) {
             check(part.renameTo(file)) { "Unable to finalize preview cache file" }
         }
     } catch (error: Throwable) {

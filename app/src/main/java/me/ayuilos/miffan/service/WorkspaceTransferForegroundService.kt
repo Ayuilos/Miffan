@@ -71,8 +71,10 @@ class WorkspaceTransferForegroundService : Service() {
             transferManager.transfers.collect { list ->
                 val active = list.filter { it.isActive }
                 if (active.isEmpty()) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelfResult(startId)
+                    if (stopSelfResult(startId)) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        cancel()
+                    }
                     return@collect
                 }
                 val now = SystemClock.elapsedRealtime()

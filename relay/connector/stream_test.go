@@ -544,3 +544,55 @@ func TestStreamConnOverAsyncPipe(t *testing.T) {
 		t.Fatalf("read = %d %x %v", kind, data, err)
 	}
 }
+
+func TestAsyncStreamPipePartialFrameCloseFailsInsteadOfTruncatedEOF(t *testing.T) {
+	p := newAsyncStreamPipe(16)
+	writeDone := make(chan error, 1)
+	go func() {
+		// 5-byte header + 64-byte payload exceeds 16B ring buffer and blocks mid-frame.
+		writeDone <- p.WriteFrame(streamTypeBinary, make([]byte, 64), 0)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	_ = p.Close()
+	if err := <-writeDone; !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected ErrClosedPipe from interrupted WriteFrame, got %v", err)
+	}
+	// Reader must receive an error rather than truncated frame bytes followed by clean EOF.
+	if _, err := io.ReadAll(p); err == nil {
+		t.Fatalf("expected error reading poisoned pipe after mid-frame close, got nil (clean EOF)")
+	}
+
+	// Write() must return exact bytes written on error rather than len(b).
+	q := newAsyncStreamPipe(4)
+	_ = q.Close()
+	if n, err := q.Write([]byte("abcdef")); n != 0 || !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("closed Write = (%d, %v), want (0, ErrClosedPipe)", n, err)
+	}
+}
+
+func TestStreamConnReadLoopExitsWhenFramesFullAndClosed(t *testing.T) {
+	c2s := newAsyncStreamPipe(asyncStreamPipeBytes)
+	s2cR, s2cW := io.Pipe()
+	_, cancel := context.WithCancel(context.Background())
+	sc := newStreamConn(cancel, c2s, s2cR)
+
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		frame := encodeStreamFrameBytes(streamTypeBinary, []byte{1, 2, 3})
+		// Fill more than the 64-frame channel without reading from sc.
+		for i := 0; i < 80; i++ {
+			if _, err := s2cW.Write(frame); err != nil {
+				return
+			}
+		}
+		_ = s2cW.Close()
+	}()
+	time.Sleep(40 * time.Millisecond)
+	_ = sc.Close()
+	select {
+	case <-writerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("readLoop / writer hung after Close() with full frames channel")
+	}
+}

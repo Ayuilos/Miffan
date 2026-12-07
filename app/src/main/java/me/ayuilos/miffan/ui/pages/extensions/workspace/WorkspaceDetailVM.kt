@@ -343,16 +343,33 @@ class WorkspaceDetailVM(
         }
     }
 
+    private fun buildIsolatedShareFile(cacheDir: File, entry: WorkspaceFileEntry): File {
+        val safeName = entry.name
+            .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_")
+            .takeUnless { it.isBlank() || it == "." || it == ".." }
+            ?: "file"
+        val key = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("$id\u0000$scopeId\u0000${state.value.area.name}\u0000${entry.path}".toByteArray())
+            .take(12)
+            .joinToString("") { byte -> "%02x".format(byte) }
+        val dir = File(cacheDir, "workspace_share/$key").apply { mkdirs() }
+        return File(dir, safeName)
+    }
+
     /**
-     * 把当前区域下的文件导出到 cacheDir 的临时文件, 完成后回调 [onReady].
-     * 供分享 / 图片预览 / 交给系统应用打开等复用 (它们都需要一个 FileProvider 可访问的真实 File).
+     * 把当前区域下的文件导出到 cacheDir 的隔离临时文件.
+     * 走 [WorkspaceFileTransferManager] 时返回 transferId，由页面监听 [transferEvents] 在前台触发分享，
+     * 避免应用级协程捕获 Activity Context 导致内存泄漏；无 manager 回退路径则通过 [onReady] 回调。
      */
-    fun exportToCacheFile(entry: WorkspaceFileEntry, cacheDir: File, onReady: (File) -> Unit) {
+    fun exportToCacheFile(
+        entry: WorkspaceFileEntry,
+        cacheDir: File,
+        onReady: ((File) -> Unit)? = null,
+    ): String? {
+        val file = buildIsolatedShareFile(cacheDir, entry)
         val manager = transferManager
         if (manager != null) {
-            val dir = File(cacheDir, "workspace_share").apply { mkdirs() }
-            val file = File(dir, entry.name)
-            manager.exportToCache(
+            return manager.exportToCache(
                 workspaceId = id,
                 area = state.value.area,
                 path = entry.path,
@@ -362,14 +379,11 @@ class WorkspaceDetailVM(
                 kind = WorkspaceTransferKind.CACHE_SHARE,
                 scopeId = scopeId,
                 isRemote = state.value.workspace?.isRemote == true,
-                onReady = onReady,
+                onReady = null,
             )
-            return
         }
         viewModelScope.launch {
             runCatching {
-                val dir = File(cacheDir, "workspace_share").apply { mkdirs() }
-                val file = File(dir, entry.name)
                 withContext(Dispatchers.IO) {
                     file.outputStream().use { raw ->
                         BufferedOutputStream(raw, 256 * 1024).use { buffered ->
@@ -386,10 +400,13 @@ class WorkspaceDetailVM(
                     }
                 }
                 file
-            }.onSuccess(onReady).onFailure { error ->
+            }.onSuccess { readyFile ->
+                onReady?.invoke(readyFile)
+            }.onFailure { error ->
                 _state.update { it.copy(error = error.workspaceErrorMessage(workspaceStrings) ?: workspaceStrings.getString(R.string.workspace_export_files_failed)) }
             }
         }
+        return null
     }
 
     fun setToolApproval(toolName: String, needsApproval: Boolean) {
