@@ -3,21 +3,25 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 type fakeUDPRelay struct {
-	sock       *net.UDPConn
-	port       int
-	hostToken  [dgramTokenSize]byte
-	clientTok  [dgramTokenSize]byte
-	mu         sync.Mutex
-	hostAddr   *net.UDPAddr
-	clientAddr *net.UDPAddr
+	sock          *net.UDPConn
+	port          int
+	hostToken     [dgramTokenSize]byte
+	clientTok     [dgramTokenSize]byte
+	mu            sync.Mutex
+	hostAddr      *net.UDPAddr
+	clientAddr    *net.UDPAddr
+	keepaliveCnt  atomic.Int64
+	forwardedCnt  atomic.Int64
 }
 
 func newFakeUDPRelay(t *testing.T) *fakeUDPRelay {
@@ -75,7 +79,26 @@ func (r *fakeUDPRelay) serve() {
 			_, _ = r.sock.WriteToUDP(out, addr)
 			continue
 		}
+		if flow == dgramFlowP2pKeepalive && n == dgramHeaderSize {
+			r.keepaliveCnt.Add(1)
+			continue
+		}
+		if flow == dgramFlowReflexReq && n >= dgramReflexReqSize && n <= 64 {
+			v4 := addr.IP.To4()
+			if v4 != nil {
+				out := make([]byte, 32)
+				copy(out[:dgramTokenSize], tok)
+				out[dgramTokenSize] = dgramFlowReflexAck
+				copy(out[dgramHeaderSize:25], buf[dgramHeaderSize:25])
+				out[25] = 4
+				binary.BigEndian.PutUint16(out[26:28], uint16(addr.Port))
+				copy(out[28:32], v4)
+				_, _ = r.sock.WriteToUDP(out, addr)
+			}
+			continue
+		}
 		if (flow == dgramFlowVideo || flow == dgramFlowCtrl || flow == dgramFlowAudio) && peerAddr != nil {
+			r.forwardedCnt.Add(1)
 			out := make([]byte, n)
 			copy(out, buf[:n])
 			copy(out[:dgramTokenSize], peerTok[:])

@@ -94,6 +94,39 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
     lateinit var ready: RelayReady
         private set
 
+    /** Derived end-to-end P2P session keys when negotiated on `media-dgram`; null otherwise. */
+    @Volatile internal var p2pKeys: RelayP2pKeys? = null
+        private set
+
+    private val textLock = Any()
+    private var textListener: ((String) -> Unit)? = null
+    private val pendingTexts = ArrayDeque<String>()
+
+    /**
+     * Attaches a listener for post-`ok` text frames (e.g. `{"t":"p2p",...}` signaling on
+     * `ch=media-dgram`), immediately replaying any frames that arrived between `ok` and attachment.
+     */
+    internal fun setTextMessageListener(listener: ((String) -> Unit)?) {
+        val buffered: List<String>
+        synchronized(textLock) {
+            textListener = listener
+            buffered = if (listener != null && pendingTexts.isNotEmpty()) {
+                pendingTexts.toList().also { pendingTexts.clear() }
+            } else {
+                emptyList()
+            }
+        }
+        for (msg in buffered) {
+            runCatching { listener?.invoke(msg) }
+        }
+    }
+
+    /** Sends a post-`ok` text frame (e.g. `{"t":"p2p",...}`), returning false if closed or failed. */
+    internal fun sendControlText(text: String): Boolean {
+        if (closed) return false
+        return runCatching { wire?.sendText(text) == true }.getOrDefault(false)
+    }
+
     /** How long [open] took, from the WebSocket request to the connector's `ok`. */
     @Volatile var openMillis: Long = 0
         private set
@@ -261,6 +294,7 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
     companion object {
         private val EOF = Any()
         private const val MAX_FRAME = 64 * 1024
+        private const val MAX_BUFFERED_TEXTS = 16
         private const val DEFAULT_MAX_QUEUED = 1L shl 20
         private const val MIN_MAX_QUEUED = 64L * 1024
 
@@ -387,7 +421,17 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
                 pongWaiter?.countDown()
                 return
             }
-            if (stage == Stage.OPEN) return // v1 carries no text after the handshake
+            if (stage == Stage.OPEN) {
+                val listener: ((String) -> Unit)?
+                synchronized(textLock) {
+                    listener = textListener
+                    if (listener == null && pendingTexts.size < MAX_BUFFERED_TEXTS) {
+                        pendingTexts.addLast(text)
+                    }
+                }
+                if (listener != null) runCatching { listener(text) }
+                return
+            }
             val message = runCatching { relayJson.decodeFromString<RelayText>(text) }.getOrNull()
             try {
                 when {
@@ -401,7 +445,54 @@ class RelaySocket private constructor(private val channel: RelayChannel, private
                     stage == Stage.CHALLENGE && message?.t == "challenge" -> {
                         val nonce = message.nonce ?: throw RelayException("bad_request")
                         val payload = RelayIds.sessionSignaturePayload(hostId, ready.sid, channel, nonce)
-                        val auth = RelayAuth(device = RelayIds.b64u(signer.publicKeySpki), sig = RelayIds.b64u(signer.sign(payload)))
+                        val v1Sig = RelayIds.b64u(signer.sign(payload))
+                        var clientEphPubB64: String? = null
+                        var p2pSigB64: String? = null
+                        val hasP2pChallenge = message.hostPub != null || message.ephPub != null || message.hostSig != null
+                        if (channel == RelayChannel.MEDIA_DGRAM && ready.capabilities?.p2p != null && hasP2pChallenge) {
+                            val hostPubB64 = message.hostPub
+                                ?: throw RelayException("bad_signature", message = "Incomplete host P2P challenge")
+                            val hostEphPubB64 = message.ephPub
+                                ?: throw RelayException("bad_signature", message = "Incomplete host P2P challenge")
+                            val hostSigB64 = message.hostSig
+                                ?: throw RelayException("bad_signature", message = "Incomplete host P2P challenge")
+                            val hostEphPub = RelayP2pCrypto.verifyHostChallenge(
+                                expectedHostId = hostId,
+                                sid = ready.sid,
+                                channel = channel.wire,
+                                nonce = nonce,
+                                hostPubB64 = hostPubB64,
+                                hostEphPubB64 = hostEphPubB64,
+                                hostSigB64 = hostSigB64,
+                            ) ?: throw RelayException("bad_signature", message = "Invalid host P2P signature")
+                            val (clientPriv, clientPub) = RelayP2pCrypto.generateX25519KeyPair()
+                            val derived = RelayP2pCrypto.deriveKeys(
+                                clientEphPriv = clientPriv,
+                                hostEphPub = hostEphPub,
+                                hostId = hostId,
+                                sid = ready.sid,
+                                channel = channel.wire,
+                                nonce = nonce,
+                            ) ?: throw RelayException("bad_signature", message = "Invalid P2P key agreement")
+                            val ephB64 = RelayIds.b64u(clientPub)
+                            val clientTranscript = RelayP2pCrypto.clientTranscript(
+                                hostId = hostId,
+                                sid = ready.sid,
+                                channel = channel.wire,
+                                nonce = nonce,
+                                hostEphPubB64 = hostEphPubB64,
+                                clientEphPubB64 = ephB64,
+                            )
+                            this@RelaySocket.p2pKeys = derived
+                            clientEphPubB64 = ephB64
+                            p2pSigB64 = RelayIds.b64u(signer.sign(clientTranscript))
+                        }
+                        val auth = RelayAuth(
+                            device = RelayIds.b64u(signer.publicKeySpki),
+                            sig = v1Sig,
+                            ephPub = clientEphPubB64,
+                            p2pSig = p2pSigB64,
+                        )
                         stage = Stage.VERDICT
                         sendText(relayJson.encodeToString(auth), via)
                     }

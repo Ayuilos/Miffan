@@ -56,6 +56,7 @@ import me.ayuilos.miffan.data.repository.RemoteStreamFallback
 import me.ayuilos.miffan.data.repository.RemoteSurfaceTarget
 import me.ayuilos.miffan.data.repository.RemoteSunshineFirewallPlan
 import me.rerere.stream.StreamStats
+import me.rerere.workspace.relay.RelayDatagramPath
 import me.rerere.workspace.screen.Framebuffer
 import me.rerere.workspace.screen.RemoteScreenFrameSink
 import me.rerere.workspace.screen.RemoteScreenOptions
@@ -125,7 +126,13 @@ data class RemoteConnectionInfo(
     val relayMediaKbps: Int? = null,
     /** Only one window of the computer is shown. */
     val window: Boolean = false,
-)
+    /** Punched peer endpoint (`ip:port`) when a relayed UDP stream is currently running P2P direct. */
+    val p2pPeerAddress: String? = null,
+    /** Live measured direct RTT in milliseconds when [p2pPeerAddress] is active. */
+    val p2pRttMillis: Long? = null,
+) {
+    val isP2pDirect: Boolean get() = p2pPeerAddress != null
+}
 
 data class RemoteScreenArgs(val workspaceId: String)
 
@@ -1067,8 +1074,34 @@ class RemoteScreenVM(
                 _platform.value = opened.platform
                 prepareTyping()
                 opened.streamFallback?.let { _notices.tryEmit(RemoteScreenNotice.StreamFallback(it)) }
-                _connectionInfo.value = RemoteConnectionInfo(opened.session.protocol, opened.streamRequested,
-                    opened.streamAddress, opened.streamFallback, skipStream, opened.relayMediaKbps, window = _target.value != null)
+                val initialP2p = opened.datagramPath?.value as? RelayDatagramPath.P2pDirect
+                _connectionInfo.value = RemoteConnectionInfo(
+                    opened.session.protocol, opened.streamRequested,
+                    opened.streamAddress, opened.streamFallback, skipStream, opened.relayMediaKbps,
+                    window = _target.value != null,
+                    p2pPeerAddress = initialP2p?.peerAddress,
+                    p2pRttMillis = initialP2p?.rttMillis,
+                )
+                opened.datagramPath?.let { pathFlow ->
+                    launch {
+                        pathFlow.collect { path ->
+                            _connectionInfo.update { current ->
+                                current?.let {
+                                    when (path) {
+                                        is RelayDatagramPath.P2pDirect -> it.copy(
+                                            p2pPeerAddress = path.peerAddress,
+                                            p2pRttMillis = path.rttMillis,
+                                        )
+                                        RelayDatagramPath.Relay -> it.copy(
+                                            p2pPeerAddress = null,
+                                            p2pRttMillis = null,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 opened.session.audio?.let { audio ->
                     if (hints.getBoolean(AUDIO_KEY, false)) audio.setEnabled(true)
                     launch { audio.enabled.collect { _audio.value = it } }

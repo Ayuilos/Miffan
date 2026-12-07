@@ -17,6 +17,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -34,6 +35,7 @@ import me.rerere.stream.StreamTcpChannel
 import me.rerere.stream.StreamTcpConnector
 import me.rerere.stream.StreamUdpTransport
 import me.rerere.workspace.RemoteWorkspaceSession
+import me.rerere.workspace.relay.RelayDatagramPath
 import me.rerere.workspace.relay.RelayDatagramSession
 import me.rerere.workspace.relay.RelayException
 
@@ -42,6 +44,7 @@ internal data class StreamOpenResult(
     val fallback: RemoteStreamFallback? = null,
     val address: String? = null,
     val relayMediaKbps: Int? = null,
+    val datagramPath: StateFlow<RelayDatagramPath>? = null,
 )
 
 internal class RemoteStreamEngine(private val identities: RemoteStreamIdentityStore, private val routes: RemoteStreamRoutes, private val context: Context) {
@@ -153,7 +156,8 @@ internal class RemoteStreamEngine(private val identities: RemoteStreamIdentitySt
                 dgram.receive(buffer, flowOut)
             override fun close() = dgram.close()
         }
-        val effectiveConfig = config.cappedForRelay(dgram.ready.pace.kbps)
+        val p2pDirectAtStart = dgram.path.value is RelayDatagramPath.P2pDirect
+        val effectiveConfig = config.cappedForRelay(if (p2pDirectAtStart) 0 else dgram.ready.pace.kbps)
         val outcome = try {
             tryCandidate(host, row, probe, app, "127.0.0.1", effectiveConfig, writeClipboard, platform, udpTransport = transport, serverInfo = info)
         } catch (error: Throwable) {
@@ -161,7 +165,11 @@ internal class RemoteStreamEngine(private val identities: RemoteStreamIdentitySt
             throw error
         }
         if (outcome.session != null) {
-            outcome.copy(address = "${dgram.udpHost}:${dgram.udpPort}", relayMediaKbps = dgram.ready.pace.kbps)
+            outcome.copy(
+                address = "${dgram.udpHost}:${dgram.udpPort}",
+                relayMediaKbps = dgram.ready.pace.kbps,
+                datagramPath = dgram.path,
+            )
         } else {
             runCatching { dgram.close() }
             outcome

@@ -11,6 +11,7 @@ export const wsUrl = (base: string, path: string) => base.replace(/^http/, "ws")
 export interface Opts {
   token?: string;
   dgram?: boolean;
+  p2p?: boolean;
 }
 
 const auth = (o?: Opts): Record<string, string> => (o?.token ? { authorization: `Bearer ${o.token}` } : {});
@@ -19,6 +20,7 @@ export interface Capabilities {
   dgram: string;
   udpPort?: number;
   udpHost?: string;
+  p2p?: string;
   stream?: boolean;
 }
 
@@ -83,7 +85,14 @@ export class HostControl {
   static async connect(base: string, key?: HostKey, opts?: Opts): Promise<HostControl> {
     const k = key ?? (await newHostKey());
     const { conn, nonce, host } = await HostControl.connectRaw(base, k, opts);
-    conn.send(JSON.stringify({ t: "auth", sig: await k.signChallenge(host, nonce), ...(opts?.dgram ? { dgram: true } : {}) }));
+    conn.send(
+      JSON.stringify({
+        t: "auth",
+        sig: await k.signChallenge(host, nonce),
+        ...(opts?.dgram ? { dgram: true } : {}),
+        ...(opts?.p2p ? { p2p: true } : {}),
+      }),
+    );
     const hello = await conn.nextJson<HelloMsg>();
     if (hello.t !== "hello") throw new Error("expected hello, got " + JSON.stringify(hello));
     return new HostControl(base, k, conn, hello);

@@ -8,12 +8,92 @@ const DGRAM_HEADER_BYTES = 17;
 const DGRAM_TOKEN_BYTES = 16;
 const DGRAM_MAX_PACKET = 2048;
 const DGRAM_MAX_PROBE_PACKET = 33; // 16B token + 1B flow + up to 16B probe nonce
+const DGRAM_MIN_REFLEX_PACKET = 48; // strictly larger than max 0xFC reply (44B for IPv6) -> zero amplification
+const DGRAM_MAX_REFLEX_PACKET = 64;
 
 const FLOW_VIDEO = 0x01;
 const FLOW_CONTROL = 0x02;
 const FLOW_AUDIO = 0x03;
+const FLOW_P2P_KEEPALIVE = 0xfb;
+const FLOW_REFLEX_ACK = 0xfc;
+const FLOW_REFLEX_REQ = 0xfd;
 const FLOW_ECHO = 0xfe;
 const FLOW_BIND = 0xff;
+
+function parseIPv4(raw: string): Uint8Array | null {
+  const parts = raw.split(".");
+  if (parts.length !== 4) return null;
+  const out = new Uint8Array(4);
+  for (let i = 0; i < 4; i++) {
+    const p = parts[i]!;
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    out[i] = n;
+  }
+  return out;
+}
+
+/**
+ * Parse a UDP peer IP string into raw bytes, unwrapping IPv4-mapped IPv6 (`::ffff:a.b.c.d` or
+ * `::ffff:xxxx:yyyy`) to `family: 4` so dual-stack sockets always report canonical IPv4 addresses.
+ */
+export function parseUdpAddress(address: string): { family: 4 | 6; bytes: Uint8Array } | null {
+  const raw = (address.split("%")[0] ?? "").trim();
+  if (!raw) return null;
+  if (!raw.includes(":")) {
+    const v4 = parseIPv4(raw);
+    return v4 ? { family: 4, bytes: v4 } : null;
+  }
+  const halves = raw.split("::");
+  if (halves.length > 2) return null;
+
+  const parsePart = (part: string, allowTrailingV4: boolean): number[] | null => {
+    if (!part) return [];
+    const segs = part.split(":");
+    const hextets: number[] = [];
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i]!;
+      if (allowTrailingV4 && i === segs.length - 1 && s.includes(".")) {
+        const v4 = parseIPv4(s);
+        if (!v4) return null;
+        hextets.push((v4[0]! << 8) | v4[1]!, (v4[2]! << 8) | v4[3]!);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(s)) return null;
+        hextets.push(parseInt(s, 16));
+      }
+    }
+    return hextets;
+  };
+
+  let hextets: number[];
+  if (halves.length === 1) {
+    const all = parsePart(halves[0]!, true);
+    if (!all || all.length !== 8) return null;
+    hextets = all;
+  } else {
+    const left = parsePart(halves[0]!, false);
+    const right = parsePart(halves[1]!, true);
+    if (!left || !right) return null;
+    const fill = 8 - left.length - right.length;
+    if (fill < 1) return null;
+    hextets = [...left, ...new Array<number>(fill).fill(0), ...right];
+  }
+
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 8; i++) {
+    out[i * 2] = (hextets[i]! >> 8) & 0xff;
+    out[i * 2 + 1] = hextets[i]! & 0xff;
+  }
+  let v4Mapped = out[10] === 0xff && out[11] === 0xff;
+  for (let i = 0; i < 10 && v4Mapped; i++) {
+    if (out[i] !== 0) v4Mapped = false;
+  }
+  if (v4Mapped) {
+    return { family: 4, bytes: out.slice(12, 16) };
+  }
+  return { family: 6, bytes: out };
+}
 
 export interface BunUdpRelayOptions {
   /** UDP port to bind (0 allocates an ephemeral port, useful for tests). */
@@ -40,6 +120,7 @@ interface PeerSlot {
   addrHost?: string;
   addrPort: number;
   onForward: (role: "c" | "h", bytes: number) => boolean;
+  onKeepalive?: (role: "c" | "h") => void;
 }
 
 function makeSlot(
@@ -47,6 +128,7 @@ function makeSlot(
   role: "c" | "h",
   token: Uint8Array,
   onForward: (role: "c" | "h", bytes: number) => boolean,
+  onKeepalive?: (role: "c" | "h") => void,
 ): PeerSlot {
   const tokenBytes = new Uint8Array(token);
   const b = Buffer.from(tokenBytes.buffer, tokenBytes.byteOffset, tokenBytes.byteLength);
@@ -60,6 +142,7 @@ function makeSlot(
     t3: b.readInt32BE(12),
     addrPort: 0,
     onForward,
+    onKeepalive,
   };
 }
 
@@ -133,8 +216,8 @@ export class BunUdpRelay {
   platformPort(): DgramPlatform {
     return {
       ...this.capability(),
-      register: (sid, clientToken, hostToken, onForward) =>
-        this.register(sid, clientToken, hostToken, onForward),
+      register: (sid, clientToken, hostToken, onForward, onKeepalive) =>
+        this.register(sid, clientToken, hostToken, onForward, onKeepalive),
       unregister: (sid) => this.unregister(sid),
     };
   }
@@ -144,13 +227,14 @@ export class BunUdpRelay {
     clientToken: Uint8Array,
     hostToken: Uint8Array,
     onForward: (role: "c" | "h", bytes: number) => boolean,
+    onKeepalive?: (role: "c" | "h") => void,
   ): void {
     if (clientToken.byteLength !== DGRAM_TOKEN_BYTES || hostToken.byteLength !== DGRAM_TOKEN_BYTES) {
       throw new Error("UDP session tokens must be 16 bytes");
     }
     this.unregister(sid);
-    const clientSlot = makeSlot(sid, "c", clientToken, onForward);
-    const hostSlot = makeSlot(sid, "h", hostToken, onForward);
+    const clientSlot = makeSlot(sid, "c", clientToken, onForward, onKeepalive);
+    const hostSlot = makeSlot(sid, "h", hostToken, onForward, onKeepalive);
     clientSlot.peer = hostSlot;
     hostSlot.peer = clientSlot;
     this.insertSlot(clientSlot);
@@ -219,6 +303,31 @@ export class BunUdpRelay {
       buf[DGRAM_TOKEN_BYTES] = FLOW_ECHO;
       try {
         sock.send(buf, port, address);
+      } catch {
+        // ignore transient send failures
+      }
+      return;
+    }
+
+    if (flow === FLOW_P2P_KEEPALIVE) {
+      if (len !== DGRAM_HEADER_BYTES) return;
+      slot.onKeepalive?.(slot.role);
+      return;
+    }
+
+    if (flow === FLOW_REFLEX_REQ) {
+      if (len < DGRAM_MIN_REFLEX_PACKET || len > DGRAM_MAX_REFLEX_PACKET) return;
+      if (port < 1 || port > 65535) return;
+      const parsed = parseUdpAddress(address);
+      if (!parsed) return;
+      // Zero-amplification in-place reply: 32B (IPv4) or 44B (IPv6), strictly < 48B min request.
+      buf[DGRAM_TOKEN_BYTES] = FLOW_REFLEX_ACK;
+      buf[25] = parsed.family;
+      buf.writeUInt16BE(port, 26);
+      buf.set(parsed.bytes, 28);
+      const respLen = 28 + parsed.bytes.byteLength;
+      try {
+        sock.send(buf.subarray(0, respLen), port, address);
       } catch {
         // ignore transient send failures
       }

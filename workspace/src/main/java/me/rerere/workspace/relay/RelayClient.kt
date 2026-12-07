@@ -431,10 +431,21 @@ class RelayClient(
                 throw RelayException(RelayException.UNREACHABLE, message = "invalid udp token size")
             }
             val udpHost = udp.host?.takeIf { it.isNotBlank() } ?: endpoint.baseUrl.toHttpUrl().host
-            val session = RelayDatagramSession(socket, udpHost, udp.port, token, DatagramSocket())
+            val session = RelayDatagramSession(
+                controlSocket = socket,
+                udpHost = udpHost,
+                udpPort = udp.port,
+                clientToken = token,
+                udpSocket = DatagramSocket(),
+                p2pKeys = socket.p2pKeys,
+                p2pUdp = socket.ready.capabilities?.p2p == "udp",
+            )
             if (!session.probe(probeTimeoutMillis)) {
                 session.close()
                 throw RelayException(RelayException.UNREACHABLE, message = "udp probe timed out")
+            }
+            if (session.p2pEnabled) {
+                session.awaitInitialPunch(RelayDatagramSession.DEFAULT_INITIAL_PUNCH_WAIT_MILLIS)
             }
             session
         } catch (t: Throwable) {

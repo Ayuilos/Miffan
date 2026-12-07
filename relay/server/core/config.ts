@@ -182,7 +182,12 @@ export interface DgramCapability {
 export function capabilitiesObject(stream = true, dgram?: DgramCapability) {
   return {
     ...(dgram && dgram.mode === "udp"
-      ? { dgram: "udp" as const, udpPort: dgram.port, ...(dgram.host ? { udpHost: dgram.host } : {}) }
+      ? {
+          dgram: "udp" as const,
+          udpPort: dgram.port,
+          ...(dgram.host ? { udpHost: dgram.host } : {}),
+          p2p: "udp" as const,
+        }
       : { dgram: "none" as const }),
     ...(stream ? { stream: true } : {}),
   };

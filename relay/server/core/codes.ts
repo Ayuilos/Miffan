@@ -99,4 +99,9 @@ export const LIMITS = {
    * from the app (auth) and two from the connector (challenge, then ok or denied).
    */
   sessionTexts: 2,
+  /**
+   * Text frames other than `ping` per side on `ch=media-dgram` sessions when P2P signaling is
+   * supported: covers the handshake plus bounded signed `{"t":"p2p",...}` candidate updates.
+   */
+  sessionTextsP2p: 16,
 } as const;

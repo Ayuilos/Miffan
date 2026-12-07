@@ -35,6 +35,8 @@ type fakeRelay struct {
 	pings     int
 	registry  []registration
 	authDgram bool
+	authP2p   bool
+	p2pCap    string
 }
 
 type registration struct {
@@ -92,6 +94,7 @@ func (f *fakeRelay) handleHost(w http.ResponseWriter, r *http.Request) {
 		T     string
 		Sig   string
 		Dgram bool
+		P2p   bool
 	}
 	if err := ws.ReadJSON(&auth); err != nil {
 		ws.Close()
@@ -110,14 +113,20 @@ func (f *fakeRelay) handleHost(w http.ResponseWriter, r *http.Request) {
 	f.control = ws
 	f.hostID = hostID
 	f.authDgram = auth.Dgram
+	f.authP2p = auth.P2p
+	p2pCap := f.p2pCap
 	f.registry = append(f.registry, registration{hostID, r.URL.Query().Get("hint"), strings.ToLower(r.Host), r.Header.Get("Authorization")})
 	f.mu.Unlock()
 	if old != nil {
 		_ = old.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4000, "replaced"), time.Now().Add(time.Second))
 		old.Close()
 	}
+	hello := map[string]any{"t": "hello", "hostId": hostID, "usage": map[string]any{"day": "2026-11-01", "budget": "ok"}}
+	if p2pCap != "" {
+		hello["capabilities"] = map[string]any{"dgram": "udp", "p2p": p2pCap}
+	}
 	f.cwmu.Lock()
-	_ = ws.WriteJSON(map[string]any{"t": "hello", "hostId": hostID, "usage": map[string]any{"day": "2026-11-01", "budget": "ok"}})
+	_ = ws.WriteJSON(hello)
 	f.cwmu.Unlock()
 	for {
 		kind, data, err := ws.ReadMessage()

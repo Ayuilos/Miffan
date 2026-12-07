@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -88,8 +89,21 @@ func (c *connector) session(ctx context.Context, l *link, sid, ch string, p pace
 		return
 	}
 	nonce := b64u.EncodeToString(nonceRaw)
+	p2pUdp := ch == "media-dgram" && l.p2pCapable() == "udp"
+	var hostEphPriv *ecdh.PrivateKey
+	var hostEphPubB64 string
+	challengeMsg := map[string]any{"t": "challenge", "v": 1, "nonce": nonce}
+	if p2pUdp {
+		if priv, err := ecdh.X25519().GenerateKey(rand.Reader); err == nil {
+			hostEphPriv = priv
+			hostEphPubB64 = b64u.EncodeToString(priv.PublicKey().Bytes())
+			challengeMsg["hostPub"] = b64u.EncodeToString(c.id.pub())
+			challengeMsg["ephPub"] = hostEphPubB64
+			challengeMsg["hostSig"] = c.id.signP2pHost(c.id.hostID, sid, ch, nonce, hostEphPubB64)
+		}
+	}
 	ws.SetReadLimit(maxTextFrame)
-	if err := writeText(map[string]any{"t": "challenge", "v": 1, "nonce": nonce}); err != nil {
+	if err := writeText(challengeMsg); err != nil {
 		return
 	}
 	// The app answers as soon as the challenge arrives (one round trip and a signature). A session that
@@ -127,15 +141,46 @@ func (c *connector) session(ctx context.Context, l *link, sid, ch string, p pace
 		closeWith(closeError, "internal")
 		return
 	}
-	deviceID, reason := verifyAuth(cfg, c.limiter, c.id.hostID, sid, ch, nonce, msg)
+	deviceID, devicePub, reason := verifyAuthKey(cfg, c.limiter, c.id.hostID, sid, ch, nonce, msg)
 	if reason != "" {
 		c.log.printf("session %s: device refused (%s)", short, reason)
 		_ = writeText(map[string]string{"t": "denied", "reason": reason})
 		closeWith(closeDenied, "denied")
 		return
 	}
+	var p2pSessionKeys *p2pKeys
+	if hostEphPriv != nil && (msg.EphPub != "" || msg.P2pSig != "") {
+		clientEphRaw, decErr := b64u.DecodeString(msg.EphPub)
+		var shared []byte
+		var ecdhErr error
+		if decErr == nil && len(clientEphRaw) == 32 &&
+			verifyP2pClientSig(devicePub, c.id.hostID, sid, ch, nonce, hostEphPubB64, msg.EphPub, msg.P2pSig) {
+			var remotePub *ecdh.PublicKey
+			remotePub, ecdhErr = ecdh.X25519().NewPublicKey(clientEphRaw)
+			if ecdhErr == nil {
+				shared, ecdhErr = hostEphPriv.ECDH(remotePub)
+			}
+		} else {
+			ecdhErr = errors.New("invalid p2p client auth")
+		}
+		if ecdhErr != nil {
+			c.limiter.fail(deviceID)
+			c.log.printf("session %s: device refused (bad p2p signature)", short)
+			_ = writeText(map[string]string{"t": "denied", "reason": reasonBadSignature})
+			closeWith(closeDenied, "denied")
+			return
+		}
+		derived, kerr := deriveP2pKeys(shared, c.id.hostID, sid, ch, nonce)
+		if kerr != nil {
+			c.limiter.fail(deviceID)
+			_ = writeText(map[string]string{"t": "denied", "reason": reasonBadSignature})
+			closeWith(closeDenied, "denied")
+			return
+		}
+		p2pSessionKeys = derived
+	}
 	if ch == "media-dgram" {
-		c.sessionDatagram(ctx, client, ws, &wmu, closeWith, short, deviceID, start, p, udpInfo)
+		c.sessionDatagram(ctx, client, ws, &wmu, closeWith, short, deviceID, start, p, udpInfo, p2pUdp, p2pSessionKeys)
 		return
 	}
 	target, err := validateTarget(cfg.Target)

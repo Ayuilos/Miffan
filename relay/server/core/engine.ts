@@ -61,6 +61,7 @@ export interface DgramPlatform extends DgramCapability {
     clientToken: Uint8Array,
     hostToken: Uint8Array,
     onForward: (role: "c" | "h", bytes: number) => boolean,
+    onKeepalive?: (role: "c" | "h") => void,
   ): void;
   unregister(sid: string): void;
 }
@@ -120,6 +121,8 @@ export interface HostAtt {
   ub: string;
   /** Whether this connector declared UDP datagram support (`"dgram": true`) in `auth`. */
   dgram?: boolean;
+  /** Whether this connector declared P2P support (`"p2p": true`) in `auth`. */
+  p2p?: boolean;
   /** Source address of a host that is not registered yet; counted (and dropped) once it authenticates. */
   reg?: string;
   /** Last `ping` the engine itself answered (Bun; the Worker answers pings without the engine). */
@@ -419,7 +422,13 @@ export class Engine {
       if (!ct || !ht || !this.p.dgram || this.p.dgram.mode !== "udp") {
         return reject("dgram_disabled", undefined, 403);
       }
-      this.p.dgram.register(route.sid, ct, ht, (role, bytes) => this.onUdpForward(route.sid, role, bytes));
+      this.p.dgram.register(
+        route.sid,
+        ct,
+        ht,
+        (role, bytes) => this.onUdpForward(route.sid, role, bytes),
+        (role) => this.onUdpKeepalive(route.sid, role),
+      );
       udpReady = {
         port: this.p.dgram.port,
         ...(this.p.dgram.host ? { host: this.p.dgram.host } : {}),
@@ -556,10 +565,12 @@ export class Engine {
 
     let sig: Bytes | null = null;
     let dgram = false;
+    let p2p = false;
     try {
-      const j = JSON.parse(msg) as { t?: unknown; sig?: unknown; dgram?: unknown };
+      const j = JSON.parse(msg) as { t?: unknown; sig?: unknown; dgram?: unknown; p2p?: unknown };
       if (j.t === "auth" && typeof j.sig === "string") sig = b64uDecode(j.sig);
       dgram = j.dgram === true;
+      p2p = j.p2p === true;
     } catch {
       // falls through to the rejection below
     }
@@ -593,7 +604,7 @@ export class Engine {
     const usage = this.usage();
     const level = this.usageKey(usage);
     const { reg: _reg, ...rest } = cur;
-    s.setAtt({ ...rest, authed: true, nonce: "", ub: level, dgram });
+    s.setAtt({ ...rest, authed: true, nonce: "", ub: level, dgram, ...(p2p ? { p2p: true } : {}) });
     // The control connection's upgrade and its auth message, counted only once the host is known.
     this.countRequest();
     this.unreported.reqs += requestUnits(1, 0);
@@ -634,10 +645,11 @@ export class Engine {
     const text = typeof msg === "string";
     let next = a;
     if (text) {
-      // PROTOCOL §5.3: a session carries text only for the end-to-end handshake (the connector's
-      // challenge and verdict, the app's auth). Anything more is refused rather than relayed unmetered.
+      // PROTOCOL §5.3 & §5.6: `control`/`media` carry text only for the handshake (2 frames/side);
+      // `media-dgram` also carries bounded signed P2P candidate signaling frames (up to 16/side).
       const tx = (a.tx ?? 0) + 1;
-      if (tx > LIMITS.sessionTexts) {
+      const maxTexts = a.ch === "media-dgram" ? LIMITS.sessionTextsP2p : LIMITS.sessionTexts;
+      if (tx > maxTexts) {
         this.log("unexpected_text", { side: a.role });
         this.shut(s, CLOSE_CODE.unexpected_text, "bad_request");
         this.peerClosed(a);
@@ -701,6 +713,19 @@ export class Engine {
     sock.setAtt(a);
     if (wasEmpty) this.reschedule();
     return true;
+  }
+
+  /**
+   * Refresh the session idle clock (`a.lb`) when a P2P-active `media-dgram` peer sends `0xFB`.
+   * Charges zero bytes, zero active minutes, and zero messages.
+   */
+  onUdpKeepalive(sid: string, role: "c" | "h"): void {
+    const sock = this.live(`${role}:${sid}`)[0];
+    if (!sock) return;
+    const a = sock.att();
+    if (a.role !== role || !a.paired || a.x) return;
+    a.lb = this.p.now();
+    sock.setAtt(a);
   }
 
   /**

@@ -4,6 +4,7 @@ import android.content.res.AssetManager
 import android.content.Context
 import android.os.Build
 import me.rerere.workspace.RemoteRoute
+import me.rerere.workspace.relay.RelayDatagramPath
 import me.rerere.workspace.relay.RelayException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -24,6 +25,7 @@ import me.rerere.cuaspace.windowThumbnail
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.joinAll
@@ -293,6 +295,8 @@ class RemoteScreenConnection internal constructor(
     val controlKey: String = hostId,
     /** Set when the picture runs through a relay: the relay's pace for it, in kbps (0 = no cap). */
     val relayMediaKbps: Int? = null,
+    /** Live transport path of a relayed UDP datagram stream (Relay vs NAT-punched P2P direct). */
+    val datagramPath: StateFlow<RelayDatagramPath>? = null,
     private val onClose: (RemoteScreenConnection) -> Unit,
 ) : Closeable {
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -700,6 +704,7 @@ class RemoteScreenRepository(
         var streamFallback: RemoteStreamFallback? = null
         var clipboard: WindowsClipboardChannel? = null
         var relayMediaKbps: Int? = null
+        var datagramPath: StateFlow<RelayDatagramPath>? = null
         val callerJob = currentCoroutineContext()[Job]
         val handle = workspaces.openLeasedRemote<RemoteDesktopSession>(workspaceId) { ssh ->
             runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) { ensureRevision(host.id, host.connectionRevision) }
@@ -805,6 +810,7 @@ class RemoteScreenRepository(
                 streamFallback = null
                 streamAddress = relayedAttempt.address
                 relayMediaKbps = relayedAttempt.relayMediaKbps
+                datagramPath = relayedAttempt.datagramPath
                 return@openLeasedRemote relayedAttempt.session
             }
 
@@ -933,7 +939,7 @@ class RemoteScreenRepository(
             }
             val platform = detected ?: RemoteScreenPlatform.parse(host.screenPlatform)
             val connection = RemoteScreenConnection(host.id, platform, workspaceId, handle, streamFallback, streamRequested, streamAddress,
-                relayMediaKbps = relayMediaKbps) { closed ->
+                relayMediaKbps = relayMediaKbps, datagramPath = datagramPath) { closed ->
                 synchronized(lock) {
                     open[host.id]?.remove(closed)
                     if (open[host.id].isNullOrEmpty()) open.remove(host.id)

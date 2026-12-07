@@ -4142,6 +4142,9 @@
   <string name="workspace_screen_mode_relay">透過中轉 · %1$s</string>
   <string name="workspace_screen_details_path_relay">透過中轉連線，比在家慢一些。回到同一網路後會再直接連線。</string>
   <string name="workspace_screen_details_path_relay_capped">透過中轉連線，速度最高 %1$.1f Mbps，比在家慢一些。回到同一網路後會再直接連線。</string>
+  <string name="workspace_screen_p2p_direct_badge">P2P 直連</string>
+  <string name="workspace_screen_details_path_p2p">P2P 直連 %1$s（已穿透 NAT，不經中轉）</string>
+  <string name="workspace_screen_details_path_p2p_rtt">P2P 直連 %1$s（%2$d ms，已穿透 NAT，不經中轉）</string>
   <string name="im_relay_test_slow_hint">每做一個動作都要等幾秒，夥伴操作會明顯變慢。可以過一會兒再測，或換個網路。</string>
   <string name="update_page_title">更新</string>
   <string name="update_page_subtitle">Miffan 有新版本了</string>

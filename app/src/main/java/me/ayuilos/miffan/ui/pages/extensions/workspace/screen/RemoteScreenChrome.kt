@@ -329,6 +329,10 @@ internal fun RemoteConnectionDetailsDialog(info: RemoteConnectionInfo, bytes: Lo
                     RemoteDesktopProtocol.SNAPSHOT -> stringResource(R.string.workspace_screen_details_snapshot)
                 })
                 DetailRow(stringResource(R.string.workspace_screen_details_path), when {
+                    info.p2pPeerAddress != null && info.p2pRttMillis != null ->
+                        stringResource(R.string.workspace_screen_details_path_p2p_rtt, info.p2pPeerAddress, info.p2pRttMillis)
+                    info.p2pPeerAddress != null ->
+                        stringResource(R.string.workspace_screen_details_path_p2p, info.p2pPeerAddress)
                     info.relayMediaKbps != null && info.relayMediaKbps > 0 ->
                         stringResource(R.string.workspace_screen_details_path_relay_capped, info.relayMediaKbps / 1000.0)
                     info.relayMediaKbps != null -> stringResource(R.string.workspace_screen_details_path_relay)

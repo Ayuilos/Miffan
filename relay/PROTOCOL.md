@@ -64,6 +64,7 @@ relay 的基础地址记作 `BASE`（例如 `https://relay.miffan.ayuilos.me`）
 
 - `impl`：`"worker"`（Cloudflare）或 `"bun"`（VPS）。
 - `capabilities.dgram`：`"none"`（未开启数据报转发）或 `"udp"`（提供 §5.5 原生 UDP 数据报转发）。当为 `"udp"` 时，还包含 `"udpPort"`（`uint16`，服务端监听的 UDP 端口）以及可选 `"udpHost"`（字符串，未提供时取中转 URL 主机名）。
+- `capabilities.p2p`：可选字符串；当服务端提供原生 UDP 数据报转发（`dgram == "udp"`）且支持 §5.6 P2P 信令与一方 UDP 反射地址探测时，为 `"udp"`。旧版中转不含此字段；未宣告 `capabilities.p2p` 时，两端不得发送 `ok` 之后的文本帧。
 - `capabilities.stream`：可选布尔值；为 `true` 时表示服务端支持 §3.3 的 HTTP 双向流传输（主要用于 HTTP/3 over QUIC / UDP，无需 WebSocket `Upgrade`）。
 - `edges`：入口 IP 候选（IPv4 或 IPv6 文本），可为空。客户端按 §8 使用。
 
@@ -102,7 +103,7 @@ connector                          relay
    │ WS GET /v1/host?pub=<b64u hostPub>[&hint=<locationHint>]
    │ ───────────────────────────────▶
    │ ◀── {"t":"challenge","nonce":"<b64u>"}
-   │ ── {"t":"auth","sig":"<b64u>"[,"dgram":true]} ──▶
+   │ ── {"t":"auth","sig":"<b64u>"[,"dgram":true][,"p2p":true]} ──▶
    │ ◀── {"t":"hello", …}            （或关闭 4401）
    │ ◀── {"t":"open", …}             （每个新会话一条）
    │ ── "ping"（每 30 秒）──▶  ◀── "pong"
@@ -110,7 +111,7 @@ connector                          relay
 
 - `pub`：`b64u(hostPub)`。relay 由它计算 `hostId`。
 - `hint`：可选，只在该 `hostId` 的状态第一次创建时有意义（Cloudflare Durable Object 的 `locationHint`；Bun 实现忽略）。
-- `签名`：`sig = Ed25519(hostKey, UTF8("miffan-relay/v1 host\n" + host + "\n" + nonce))`，其中 `host` 是请求的 `Host` 头的值（小写），`nonce` 是 challenge 中的 b64u 文本原样。支持 `ch=media-dgram` 的 connector 在 `auth` 中附带 `"dgram": true`。
+- `签名`：`sig = Ed25519(hostKey, UTF8("miffan-relay/v1 host\n" + host + "\n" + nonce))`，其中 `host` 是请求的 `Host` 头的值（小写），`nonce` 是 challenge 中的 b64u 文本原样。支持 `ch=media-dgram` 的 connector 在 `auth` 中附带 `"dgram": true`，支持 §5.6 P2P 的 connector 可附带 `"p2p": true`。
 - relay 必须在 10 秒内收到正确签名，否则关闭 4401。
 - 同一 `hostId` 只保留一条控制连接：新连接**验签通过后**，旧连接以 4000 `replaced` 关闭。
 - 首次出现的 `hostId` 受按来源 IP 的注册频率限制（策略 `access.registrationsPerIpPerDay`）：升级前检查，超出返回 429 `too_many_registrations`；只有**验签通过**后才计数并为它建立状态，未通过验签的连接不留下任何记录。IPv6 地址按 /64 前缀计数，IPv4 映射地址按其 IPv4 地址计数。
@@ -188,7 +189,7 @@ App                         relay                         connector
 
 `ready` 之后，relay **原样转发**两侧的文本帧和二进制帧，唯一例外是文本 `ping`：由 relay 直接回复 `pong`，不转发。
 
-文本帧只用于端到端握手（§5.2）：除 `ping` 外，每一侧在整个会话中最多发送 2 条文本帧（App 只需要 `auth`；connector 需要 `challenge` 和 `ok`/`denied`）。超出时 relay 以 1008 `bad_request` 关闭这一侧，并以 1000 `peer_closed` 关闭另一侧。转发的文本帧计入字节数，但不算活动（§5.3 空闲、§6.3 活跃分钟）。
+文本帧在 `ch=control` / `ch=media` 上只用于端到端握手（§5.2）：除 `ping` 外，每一侧在整个会话中最多发送 2 条文本帧（App 只需要 `auth`；connector 需要 `challenge` 和 `ok`/`denied`）。在 `ch=media-dgram` 上，当服务端宣告 `capabilities.p2p` 时，允许每侧最多发送 16 条文本帧以携带 §5.6 的端到端签名 P2P 候选信令（未宣告 `capabilities.p2p` 的旧版中转仍保持 2 条上限，客户端不得越界）。超出时 relay 以 1008 `bad_request` 关闭这一侧，并以 1000 `peer_closed` 关闭另一侧。转发的文本帧计入字节数，但不算活动（§5.3 空闲、§6.3 活跃分钟）。
 
 ### 5.2 端到端握手
 
@@ -261,6 +262,9 @@ App                         relay                         connector
 | `0x01` | Sunshine 视频 RTP / FEC 数据与回包 | `127.0.0.1:47998` |
 | `0x02` | Sunshine ENet 控制 / 键鼠输入 | `127.0.0.1:47999` |
 | `0x03` | Sunshine 音频 RTP / ping | `127.0.0.1:48000` |
+| `0xFB` | P2P 备用中转保活（总长固定 17 字节：仅 16B 令牌 + `0xFB`，由客户端/主机发给 relay）；刷新发送方 NAT 映射并重置会话 `idleTimeoutS`（不计媒体字节、活跃分钟或消息数，且不产生任何回复字节） | 不转发 |
+| `0xFC` | 反射地址回显（由 relay 发回发送端，严格零放大 `respLen < reqLen`：`[0..15]` 令牌、`[16]` `0xFC`、`[17..24]` 回显 8B nonce、`[25]` 地址族 `4`/`6`、`[26..27]` 观测端口 `uint16 BE`、`[28..31]` 4B IPv4 总长 32B 或 `[28..43]` 16B IPv6 总长 44B；IPv4 映射 IPv6 `::ffff:a.b.c.d` 必须解包为 `family=4`） | 不转发 |
+| `0xFD` | 反射地址探测（总长 `48..64` 字节：`[0..15]` 令牌、`[16]` `0xFD`、`[17..24]` 8B 随机 nonce、`[25..len-1]` 零填充）；绑定发送方地址并触发 `0xFC` 回显 | 不转发 |
 | `0xFF` | 绑定 / 探测 / NAT 保活（载荷 `0..16` 字节，由客户端发给 relay） | 不转发 |
 | `0xFE` | 探测回显（由 relay 发回发送端，原样带回 `0xFF` 的令牌与 `0..16` 字节载荷） | 不转发 |
 
@@ -271,8 +275,68 @@ App                         relay                         connector
 - **原地令牌替换与非阻塞转发**：转发 `0x01`/`0x02`/`0x03` 时，relay 将报文头部的发送方 16 字节令牌原地替换为对端令牌，经 `media` 通道令牌桶监督后转发给对端已绑定的 `(address, port)`。
 - **限速、计量与生命周期**：
   - 字节率限制与 `ch=media` 共用 `policy.media` 的 `kbps` / `burstKb` 与 1.5 倍突发窗口，但帧率上限为 `0`（不限 UDP 包数）。**超速的数据报直接静默丢弃**，不关闭会话控制连接。
-  - 仅 `0x01`/`0x02`/`0x03` 成功转发的数据报计入该电脑 `media` 流量与活跃分钟并重置 `idleTimeoutS`（不计入 `hostDailyMessages` / `globalDailyRequests`）；`0xFF`/`0xFE` 探测与保活不计流量，也不重置 `idleTimeoutS`。
+  - 仅 `0x01`/`0x02`/`0x03` 成功转发的数据报计入该电脑 `media` 流量与活跃分钟并重置 `idleTimeoutS`（不计入 `hostDailyMessages` / `globalDailyRequests`）；`0xFF`/`0xFE` 与 `0xFD`/`0xFC` 探测不计流量也不重置 `idleTimeoutS`；`0xFB` 仅在 P2P 直连活跃期间刷新 `idleTimeoutS` 与 NAT 映射，不计流量、活跃分钟或消息数。
   - 会话控制连接关闭、空闲超时、或 `media` 配额 / 全局预算耗尽时，relay 关闭控制连接并立即注销 `clientToken` 与 `hostToken`。
+
+### 5.6 端到端认证的 P2P 直连升级（`ch=media-dgram`）
+
+在不可信中转模型（§1）下，当服务端宣告 `capabilities.p2p == "udp"` 时，`ch=media-dgram` 会话可在不依赖任何第三方 STUN 服务器的前提下升级为端到端认证的 UDP P2P 直连，绕过中转媒体带宽上限与配额；打洞失败或直连中断时无缝回退至 §5.5 的中转路径。旧版中转、connector 或 App 忽略未知字段，保持 100% 向后兼容。
+
+#### 1. 端到端密钥协商（绑定主机与设备身份）
+
+- **connector → App（`challenge` 扩展字段）**：当 `ch == "media-dgram"` 且中转宣告 `capabilities.p2p == "udp"` 时，connector 生成临时 X25519 密钥对 `(hostEphPriv, hostEphPub)`，并用永久 Ed25519 `hostKey` 签发：
+  - `hostTranscript = UTF8("miffan-relay/v1 p2p-host\n" + hostId + "\n" + sid + "\n" + ch + "\n" + nonce + "\n" + b64u(hostEphPub))`
+  - `hostSig = Ed25519(hostPriv, hostTranscript)`
+  - 在 `challenge` 中附带可选字段 `"hostPub": "<b64u 32B>"`、`"ephPub": "<b64u 32B>"`、`"hostSig": "<b64u 64B>"`。
+  - App 必须校验 `hostId(hostPub) == expectedHostId` 且 `Ed25519.Verify(hostPub, hostTranscript, hostSig)` 通过；若字段存在但校验失败，必须视为篡改并以 `bad_signature` 拒绝会话。
+- **App → connector（`auth` 扩展字段）**：校验 `challenge` 通过后，App 生成临时 X25519 密钥对 `(clientEphPriv, clientEphPub)`，保留 v1 `sig` 不变，并用 Android Keystore ECDSA P-256 `deviceKey` 签发：
+  - `clientTranscript = UTF8("miffan-relay/v1 p2p-client\n" + hostId + "\n" + sid + "\n" + ch + "\n" + nonce + "\n" + b64u(hostEphPub) + "\n" + b64u(clientEphPub))`
+  - `p2pSig = ECDSA-P256-SHA256(devicePriv, clientTranscript)`（DER）
+  - 在 `auth` 中附带 `"ephPub": "<b64u 32B>"`、`"p2pSig": "<b64u DER>"`。
+  - connector 用允许列表中的设备公钥验证 `p2pSig`；若存在字段但验签失败，以 `denied (bad_signature)` + `4403` 关闭。
+- **密钥派生（HKDF-SHA256，RFC 5869）**：
+  - `IKM = X25519(ephPriv, peerEphPub)`（32 字节；必须拒绝全零共享密钥）。
+  - `salt = SHA-256(UTF8(hostId + "\n" + sid + "\n" + ch + "\n" + nonce))`。
+  - `info = UTF8("miffan-p2p/v1")`。
+  - 输出 64 字节 `OKM`：`c2hToken = OKM[0..15]`（App → 主机直连令牌）、`h2cToken = OKM[16..31]`（主机 → App 直连令牌）、`punchMacKey = OKM[32..63]`（信令与打洞 MAC 密钥）。中转无法得知以上任意密钥或直连令牌。
+
+#### 2. 候选地址信令（`{"t":"p2p",...}`）
+
+`ok` 之后，两端使用**未连接（unconnected）双栈 UDP 套接字**通过中转的 `0xFD`/`0xFC` 观测自身外网反射地址（`kind = "srflx"`），并枚举本机可用 LAN/Tailscale/IPv6 地址（`kind = "host"`），经会话控制连接发送：
+
+```json
+{
+  "t": "p2p",
+  "cands": [
+    { "ip": "192.168.1.42", "port": 54321, "kind": "host" },
+    { "ip": "203.0.113.5", "port": 41002, "kind": "srflx" }
+  ],
+  "mac": "<b64u 32B HMAC-SHA256>"
+}
+```
+
+- `mac = HMAC-SHA256(punchMacKey, UTF8("miffan-p2p/v1 cands\n" + role + "\n" + canonicalCands))`，其中发送方为 connector 时 `role = "h"`、为 App 时 `role = "c"`，`canonicalCands` 将 `cands` 按顺序格式化为 `"${kind}|${ip}|${port}"` 并以 `"\n"` 连接（空数组为空串）。
+- 接收方必须恒定时间验证 `mac`，最多接受 12 条合法候选，过滤未指定、多播、链路本地及（非回环中转测试场景下的）回环地址，防止不可信中转注入任意受害者地址触发反射攻击。
+
+#### 3. UDP 打洞报文与路径切换（RFC 9443 兼容）
+
+打洞报文固定 **53 字节**（首字节 `0x10`，满足 `(byte[0] & 0x40) == 0`，与后续 QUIC 数据报无冲突，且严格零放大）：
+
+```text
+[0..3]   4B 魔数：0x10, 'M'(0x4D), 'F'(0x46), 'P'(0x50)
+[4]      1B 类型：0x01 = PUNCH_PING，0x02 = PUNCH_PONG
+[5..12]  8B sessionTag = SHA-256(punchMacKey || UTF8("tag"))[0..7]
+[13..20] 8B 随机 nonce（PUNCH_PONG 原样回显）
+[21..52] 32B HMAC-SHA256(punchMacKey, pkt[0..20] || dirByte)
+         （App 发送时 dirByte = 'C' 0x43；connector 发送时 dirByte = 'H' 0x48）
+```
+
+- 收到合法 `PUNCH_PING` 时，受限速（最多 20 次/秒）立即向来源地址回发 `PUNCH_PONG` 并将其记为对端反射候选（`prflx`）；收到匹配己方待确认 `nonce` 的合法 `PUNCH_PONG` 后，确认双向可达并计算 RTT，将发送路径切换为 P2P 直连。
+- **直连媒体传输与无缝回退**：
+  - 直连媒体报文复用 17 字节头（App → 主机用 `c2hToken`，主机 → App 用 `h2cToken`，`[16]` 为 `0x01`/`0x02`/`0x03`），connector 在直连路径上**跳过中转媒体限速桶**。
+  - 两端接收端同时接受直连令牌与中转令牌，切换无丢帧。
+  - 直连期间每秒向对端发送 1 次 `PUNCH_PING` 维持 NAT 映射；连续 2.5 秒未收到任何直连媒体或有效打洞响应时立即切回备用中转路径，并自动尝试重新打洞。
+  - 直连活跃期间每 15 秒向中转发送 17 字节 `0xFB`（连同 `0xFF` NAT 保活），确保中转空闲超时不会误关会话，同时不消耗中转流量与活跃分钟配额。
 
 ## 6. 策略、限速与计量
 

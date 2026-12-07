@@ -53,6 +53,7 @@ data class RelayCapabilities(
     val dgram: String = "none",
     val udpPort: Int? = null,
     val udpHost: String? = null,
+    val p2p: String? = null,
     val stream: Boolean = false,
 )
 
@@ -95,10 +96,25 @@ internal data class RelayText(
     val t: String,
     val nonce: String? = null,
     val reason: String? = null,
+    val hostPub: String? = null,
+    val ephPub: String? = null,
+    val hostSig: String? = null,
 )
 
 @Serializable
-internal data class RelayAuth(val t: String = "auth", val device: String, val sig: String)
+internal data class RelayAuth(
+    val t: String = "auth",
+    val device: String,
+    val sig: String,
+    val ephPub: String? = null,
+    val p2pSig: String? = null,
+)
+
+/** Live transport path of a `ch=media-dgram` session (relay vs NAT-punched P2P direct). */
+sealed interface RelayDatagramPath {
+    data object Relay : RelayDatagramPath
+    data class P2pDirect(val peerAddress: String, val rttMillis: Long?) : RelayDatagramPath
+}
 
 enum class RelayChannel(val wire: String) {
     CONTROL("control"),

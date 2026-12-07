@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/ecdsa"
 	"sync"
 	"time"
 )
@@ -123,6 +124,8 @@ type authMessage struct {
 	T      string `json:"t"`
 	Device string `json:"device"`
 	Sig    string `json:"sig"`
+	EphPub string `json:"ephPub,omitempty"`
+	P2pSig string `json:"p2pSig,omitempty"`
 }
 
 // verifyAuth decides a handshake. On success it returns the deviceId; otherwise the reason to send in
@@ -132,12 +135,18 @@ type authMessage struct {
 // lock nor the device's own failures can keep it out. The locks only answer "busy" in place of a refusal
 // that was coming anyway.
 func verifyAuth(cfg *config, limiter *failureLimiter, hostID, sid, ch, nonce string, msg authMessage) (string, string) {
-	refuse := func(deviceID, reason string) (string, string) {
+	deviceID, _, reason := verifyAuthKey(cfg, limiter, hostID, sid, ch, nonce, msg)
+	return deviceID, reason
+}
+
+// verifyAuthKey performs verifyAuth and also returns the verified ECDSA P-256 public key on success.
+func verifyAuthKey(cfg *config, limiter *failureLimiter, hostID, sid, ch, nonce string, msg authMessage) (string, *ecdsa.PublicKey, string) {
+	refuse := func(deviceID, reason string) (string, *ecdsa.PublicKey, string) {
 		if !limiter.allow(deviceID) {
-			return deviceID, reasonBusy
+			return deviceID, nil, reasonBusy
 		}
 		limiter.fail(deviceID)
-		return deviceID, reason
+		return deviceID, nil, reason
 	}
 	if msg.T != "auth" {
 		return refuse("", reasonBadSignature)
@@ -151,14 +160,14 @@ func verifyAuth(cfg *config, limiter *failureLimiter, hostID, sid, ch, nonce str
 	if entry == nil || !samePub(entry, der) {
 		// Unknown devices are counted globally only: per-device entries for keys anyone can mint would
 		// just fill the table.
-		_, reason := refuse("", reasonUnknown)
-		return deviceID, reason
+		_, _, reason := refuse("", reasonUnknown)
+		return deviceID, nil, reason
 	}
 	if !verifySession(pub, hostID, sid, ch, nonce, msg.Sig) {
 		return refuse(deviceID, reasonBadSignature)
 	}
 	limiter.success(deviceID)
-	return deviceID, ""
+	return deviceID, pub, ""
 }
 
 func samePub(entry *device, der []byte) bool {

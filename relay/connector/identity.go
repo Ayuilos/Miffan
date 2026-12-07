@@ -16,10 +16,12 @@ import (
 	"strings"
 )
 
-// Protocol constants (relay/PROTOCOL.md §2, §4, §5.2).
+// Protocol constants (relay/PROTOCOL.md §2, §4, §5.2, §5.6).
 const (
-	hostSigPrefix    = "miffan-relay/v1 host\n"
-	sessionSigPrefix = "miffan-relay/v1 session\n"
+	hostSigPrefix      = "miffan-relay/v1 host\n"
+	sessionSigPrefix   = "miffan-relay/v1 session\n"
+	p2pHostSigPrefix   = "miffan-relay/v1 p2p-host\n"
+	p2pClientSigPrefix = "miffan-relay/v1 p2p-client\n"
 )
 
 var (
@@ -55,6 +57,12 @@ func (i *identity) pub() []byte { return i.priv.Public().(ed25519.PublicKey) }
 // signHost signs the control-connection challenge: host is the lower-case Host header value.
 func (i *identity) signHost(host, nonce string) string {
 	return b64u.EncodeToString(ed25519.Sign(i.priv, []byte(hostSigPrefix+host+"\n"+nonce)))
+}
+
+// signP2pHost binds the host's ephemeral X25519 key to this session with its persistent Ed25519 identity.
+func (i *identity) signP2pHost(hostID, sid, ch, nonce, hostEphPubB64 string) string {
+	msg := p2pHostSigPrefix + hostID + "\n" + sid + "\n" + ch + "\n" + nonce + "\n" + hostEphPubB64
+	return b64u.EncodeToString(ed25519.Sign(i.priv, []byte(msg)))
 }
 
 // loadIdentity reads host.key. A missing file is reported as os.ErrNotExist.
@@ -118,5 +126,20 @@ func verifySession(pub *ecdsa.PublicKey, hostID, sid, ch, nonce, sigB64 string) 
 		return false
 	}
 	digest := sha256.Sum256(sessionMessage(hostID, sid, ch, nonce))
+	return ecdsa.VerifyASN1(pub, digest[:], sig)
+}
+
+// p2pClientMessage is what an App signs to bind its ephemeral X25519 key (PROTOCOL §5.6).
+func p2pClientMessage(hostID, sid, ch, nonce, hostEphPubB64, clientEphPubB64 string) []byte {
+	return []byte(p2pClientSigPrefix + hostID + "\n" + sid + "\n" + ch + "\n" + nonce + "\n" + hostEphPubB64 + "\n" + clientEphPubB64)
+}
+
+// verifyP2pClientSig checks an ECDSA P-256 / SHA-256 DER signature over p2pClientMessage.
+func verifyP2pClientSig(pub *ecdsa.PublicKey, hostID, sid, ch, nonce, hostEphPubB64, clientEphPubB64, sigB64 string) bool {
+	sig, err := b64u.DecodeString(sigB64)
+	if err != nil || len(sig) == 0 || len(sig) > 80 {
+		return false
+	}
+	digest := sha256.Sum256(p2pClientMessage(hostID, sid, ch, nonce, hostEphPubB64, clientEphPubB64))
 	return ecdsa.VerifyASN1(pub, digest[:], sig)
 }

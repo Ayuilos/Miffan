@@ -5,7 +5,7 @@ import { b64uDecode } from "../../core/crypto.ts";
 import { Engine } from "../../core/engine.ts";
 import { HostLedger } from "../../core/ledger.ts";
 import { createBunRelay, sqlite } from "../../bun/relay.ts";
-import { BunUdpRelay } from "../../bun/udp.ts";
+import { BunUdpRelay, parseUdpAddress } from "../../bun/udp.ts";
 import { HostControl, openSession } from "../client/client.ts";
 import { newHostKey, type HostKey } from "../client/keys.ts";
 import { FakeSock, World } from "./fake.ts";
@@ -13,7 +13,12 @@ import { FakeSock, World } from "./fake.ts";
 function withDgram(w: World, port = 8444) {
   const registered = new Map<
     string,
-    { ct: Uint8Array; ht: Uint8Array; onForward: (role: "c" | "h", bytes: number) => boolean }
+    {
+      ct: Uint8Array;
+      ht: Uint8Array;
+      onForward: (role: "c" | "h", bytes: number) => boolean;
+      onKeepalive?: (role: "c" | "h") => void;
+    }
   >();
   const platform = {
     ...w.platform(),
@@ -26,8 +31,9 @@ function withDgram(w: World, port = 8444) {
         clientToken: Uint8Array,
         hostToken: Uint8Array,
         onForward: (role: "c" | "h", bytes: number) => boolean,
+        onKeepalive?: (role: "c" | "h") => void,
       ) {
-        registered.set(sid, { ct: clientToken, ht: hostToken, onForward });
+        registered.set(sid, { ct: clientToken, ht: hostToken, onForward, onKeepalive });
       },
       unregister(sid: string) {
         registered.delete(sid);
@@ -115,7 +121,7 @@ describe("engine media-dgram", () => {
     expect(ready).toMatchObject({
       t: "ready",
       ch: "media-dgram",
-      capabilities: { dgram: "udp", udpPort: 8444, stream: true },
+      capabilities: { dgram: "udp", udpPort: 8444, p2p: "udp", stream: true },
       udp: { port: 8444 },
     });
     expect(b64uDecode(ready.udp.token)?.byteLength).toBe(16);
@@ -187,6 +193,87 @@ describe("engine media-dgram", () => {
     expect(data.closedWith).toEqual([4429, "quota_exhausted"]);
     expect(registered.has(open.sid)).toBe(false);
   });
+
+  test("0xFB standby keepalive extends idle deadline without charging quota or messages", async () => {
+    const w = new World();
+    const { platform, registered } = withDgram(w, 8444);
+    const cfg = parseConfig({
+      policy: {
+        media: { allowed: true, kbps: 4000, burstKb: 1024 },
+        limits: { sessionsPerHost: 4, idleTimeoutS: 5 },
+      },
+    });
+    const engine = new Engine(platform, cfg);
+    const key = await newHostKey();
+    const host = await connectHost(w, engine, key, true);
+
+    await engine.start({ kind: "connect", hostId: key.hostId, ch: "media-dgram" }, w.requestCtx());
+    const open = host.texts.filter((t) => t.t === "open").at(-1);
+    const app = w.socks.at(-1)!;
+    await engine.start({ kind: "data", hostId: key.hostId, sid: open.sid }, w.requestCtx());
+    const data = w.socks.at(-1)!;
+    const reg = registered.get(open.sid)!;
+
+    // Advance 4s and send 0xFB standby keepalive (resets idle deadline to t+9s)
+    w.t += 4_000;
+    host.autoPing = w.t;
+    app.autoPing = w.t;
+    data.autoPing = w.t;
+    reg.onKeepalive!("c");
+
+    // At t0+6s (past initial 5s idleTimeoutS), session must stay alive!
+    w.t += 2_000;
+    await engine.onAlarm();
+    expect(app.closedWith).toBeUndefined();
+
+    // Advance past t0+9s without further 0xFB -> session now closes as idle, with 0 media bytes/minutes/msgs
+    w.t += 4_000;
+    host.autoPing = w.t;
+    app.autoPing = w.t;
+    data.autoPing = w.t;
+    await engine.onAlarm();
+    await w.settle();
+    expect(app.closedWith).toEqual([1000, "idle"]);
+    const totals = new HostLedger(sqlite(w.db), key.hostId).totals(w.t);
+    expect(totals.dayMedia).toBe(0);
+    expect(totals.dayActiveMin).toBe(0);
+    expect(totals.dayMsgs).toBe(0);
+  });
+
+  test("media-dgram allows up to 16 text frames per side for P2P signaling while control keeps limit 2", async () => {
+    const w = new World();
+    const { platform } = withDgram(w, 8444);
+    const engine = new Engine(platform, parseConfig({}));
+    const key = await newHostKey();
+    const host = await connectHost(w, engine, key, true);
+
+    // 1. media-dgram allows 16 text frames from app, rejects 17th with 1008
+    await engine.start({ kind: "connect", hostId: key.hostId, ch: "media-dgram" }, w.requestCtx());
+    const open = host.texts.filter((t) => t.t === "open").at(-1);
+    const app = w.socks.at(-1)!;
+    await engine.start({ kind: "data", hostId: key.hostId, sid: open.sid }, w.requestCtx());
+    const data = w.socks.at(-1)!;
+
+    for (let i = 0; i < 16; i++) {
+      await engine.onMessage(app, JSON.stringify({ t: "p2p", i }));
+      expect(app.closedWith).toBeUndefined();
+    }
+    expect(data.sent.length).toBe(16);
+    await engine.onMessage(app, JSON.stringify({ t: "p2p", i: 16 }));
+    expect(app.closedWith).toEqual([1008, "bad_request"]);
+    expect(data.closedWith).toEqual([1000, "peer_closed"]);
+
+    // 2. control channel still enforces limit 2
+    await engine.start({ kind: "connect", hostId: key.hostId, ch: "control" }, w.requestCtx());
+    const openCtrl = host.texts.filter((t) => t.t === "open").at(-1);
+    const appCtrl = w.socks.at(-1)!;
+    await engine.start({ kind: "data", hostId: key.hostId, sid: openCtrl.sid }, w.requestCtx());
+    await engine.onMessage(appCtrl, '{"t":"auth"}');
+    await engine.onMessage(appCtrl, '{"t":"second"}');
+    expect(appCtrl.closedWith).toBeUndefined();
+    await engine.onMessage(appCtrl, '{"t":"third"}');
+    expect(appCtrl.closedWith).toEqual([1008, "bad_request"]);
+  });
 });
 
 async function udpPeer() {
@@ -251,16 +338,16 @@ describe("BunUdpRelay end-to-end", () => {
       expect(await infoRes.json()).toMatchObject({
         v: 1,
         impl: "bun",
-        capabilities: { dgram: "udp", udpPort: udp.port, stream: true },
+        capabilities: { dgram: "udp", udpPort: udp.port, p2p: "udp", stream: true },
       });
 
-      const host = await HostControl.connect(base, undefined, { dgram: true });
-      expect(host.hello.capabilities).toEqual({ dgram: "udp", udpPort: udp.port, stream: true });
+      const host = await HostControl.connect(base, undefined, { dgram: true, p2p: true });
+      expect(host.hello.capabilities).toEqual({ dgram: "udp", udpPort: udp.port, p2p: "udp", stream: true });
 
       const sess = await openSession(host, "media-dgram");
       expect(sess.open.udp?.port).toBe(udp.port);
       expect(sess.ready.udp?.port).toBe(udp.port);
-      expect(sess.ready.capabilities).toEqual({ dgram: "udp", udpPort: udp.port, stream: true });
+      expect(sess.ready.capabilities).toEqual({ dgram: "udp", udpPort: udp.port, p2p: "udp", stream: true });
 
       const cTok = b64uDecode(sess.ready.udp!.token)!;
       const hTok = b64uDecode(sess.open.udp!.token)!;
@@ -340,6 +427,90 @@ describe("BunUdpRelay end-to-end", () => {
       server.stop(true);
       udp.close();
     }
+  });
+
+  test("0xFD reflexive observation (zero-amplification) and 0xFB standby keepalive", async () => {
+    const udp = await BunUdpRelay.create({ port: 0, hostname: "127.0.0.1" });
+    const cTok = new Uint8Array(16).fill(0x22);
+    const hTok = new Uint8Array(16).fill(0x33);
+    const keepalives: Array<"c" | "h"> = [];
+    udp.register("sid-p2p", cTok, hTok, () => true, (role) => keepalives.push(role));
+    const peer = await udpPeer();
+    try {
+      // Too short (<48B) -> silently dropped
+      const shortReq = new Uint8Array(47);
+      shortReq.set(cTok, 0);
+      shortReq[16] = 0xfd;
+      peer.sock.send(shortReq, udp.port, "127.0.0.1");
+      await peer.expectNothing();
+
+      // Too long (>64B) -> silently dropped
+      const longReq = new Uint8Array(65);
+      longReq.set(cTok, 0);
+      longReq[16] = 0xfd;
+      peer.sock.send(longReq, udp.port, "127.0.0.1");
+      await peer.expectNothing();
+
+      // Unknown token -> silently dropped
+      const badTok = new Uint8Array(48).fill(0x99);
+      badTok[16] = 0xfd;
+      peer.sock.send(badTok, udp.port, "127.0.0.1");
+      await peer.expectNothing();
+
+      // Valid 48B 0xFD -> 32B 0xFC with observed IPv4 + port
+      const req = new Uint8Array(48);
+      req.set(cTok, 0);
+      req[16] = 0xfd;
+      const nonce = Uint8Array.from([10, 20, 30, 40, 50, 60, 70, 80]);
+      req.set(nonce, 17);
+      peer.sock.send(req, udp.port, "127.0.0.1");
+      const ack = await peer.nextPacket();
+      expect(ack.data.byteLength).toBe(32); // strictly < 48B
+      expect(ack.data.subarray(0, 16)).toEqual(Buffer.from(cTok));
+      expect(ack.data[16]).toBe(0xfc);
+      expect(ack.data.subarray(17, 25)).toEqual(Buffer.from(nonce));
+      expect(ack.data[25]).toBe(4);
+      expect(ack.data.readUInt16BE(26)).toBe(peer.sock.port);
+      expect(Array.from(ack.data.subarray(28, 32))).toEqual([127, 0, 0, 1]);
+
+      // Oversized 0xFB (>17B) ignored; exact 17B invokes onKeepalive with 0 reply bytes
+      const badKa = new Uint8Array(18);
+      badKa.set(cTok, 0);
+      badKa[16] = 0xfb;
+      peer.sock.send(badKa, udp.port, "127.0.0.1");
+      await peer.expectNothing();
+      expect(keepalives).toEqual([]);
+
+      const ka = new Uint8Array(17);
+      ka.set(cTok, 0);
+      ka[16] = 0xfb;
+      peer.sock.send(ka, udp.port, "127.0.0.1");
+      await peer.expectNothing();
+      expect(keepalives).toEqual(["c"]);
+    } finally {
+      peer.sock.close();
+      udp.close();
+    }
+  });
+});
+
+describe("parseUdpAddress", () => {
+  test("parses IPv4, unwraps IPv4-mapped IPv6, parses IPv6 with zones, rejects malformed", () => {
+    expect(parseUdpAddress("203.0.113.5")).toEqual({ family: 4, bytes: Uint8Array.from([203, 0, 113, 5]) });
+    expect(parseUdpAddress("::ffff:203.0.113.5")).toEqual({ family: 4, bytes: Uint8Array.from([203, 0, 113, 5]) });
+    expect(parseUdpAddress("::FFFF:7f00:1")).toEqual({ family: 4, bytes: Uint8Array.from([127, 0, 0, 1]) });
+    expect(parseUdpAddress("::1")).toEqual({
+      family: 6,
+      bytes: Uint8Array.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    });
+    expect(parseUdpAddress("2001:db8::1%en0")).toEqual({
+      family: 6,
+      bytes: Uint8Array.from([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    });
+    expect(parseUdpAddress("")).toBeNull();
+    expect(parseUdpAddress("999.0.0.1")).toBeNull();
+    expect(parseUdpAddress("2001::db8::1")).toBeNull();
+    expect(parseUdpAddress("not-an-ip")).toBeNull();
   });
 });
 

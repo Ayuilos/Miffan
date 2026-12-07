@@ -365,9 +365,27 @@ internal fun RemoteScreenScaffold(
                                 },
                                 breathing = state == RemoteScreenUiState.Connecting || (!userHolds && (partnerBusy || awaitingApproval)),
                                 description = listOfNotNull(status, driving).joinToString(" · "))
-                            if (connection?.relayMediaKbps != null) Icon(HugeIcons.CloudServer,
-                                stringResource(R.string.workspace_screen_relay), Modifier.size(13.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            when {
+                                connection?.isP2pDirect == true -> Surface(
+                                    onClick = { details = true },
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.workspace_screen_p2p_direct_badge),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                                connection?.relayMediaKbps != null -> Icon(
+                                    HugeIcons.CloudServer,
+                                    stringResource(R.string.workspace_screen_relay),
+                                    Modifier.size(13.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             connection?.let {
                                 val tag = remoteScreenQualityTag(resources, quality, it.protocol, custom, it.window)
                                 RemoteModeTag(remoteScreenModeIcon(it.protocol, it.window),

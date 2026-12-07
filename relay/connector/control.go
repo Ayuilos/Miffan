@@ -69,6 +69,7 @@ type link struct {
 	activeEdge    string
 	viaStream     bool
 	streamCapable bool
+	p2pMode       string
 	// lowLatency: the relay does not bill per frame (no daily message quota), so output is framed
 	// without the 2/10/40 ms coalescing that spares a metered platform's message count.
 	lowLatency bool
@@ -93,13 +94,20 @@ func (l *link) closeH3Pool() {
 	}
 }
 
-func (l *link) setControlMeta(viaStream bool, edge string, streamCapable, lowLatency bool) {
+func (l *link) setControlMeta(viaStream bool, edge string, streamCapable bool, p2pMode string, lowLatency bool) {
 	l.selMu.Lock()
 	l.viaStream = viaStream
 	l.activeEdge = edge
 	l.streamCapable = streamCapable
+	l.p2pMode = p2pMode
 	l.lowLatency = lowLatency
 	l.selMu.Unlock()
+}
+
+func (l *link) p2pCapable() string {
+	l.selMu.Lock()
+	defer l.selMu.Unlock()
+	return l.p2pMode
 }
 
 func (l *link) lowLatencyFraming() bool {
@@ -377,7 +385,7 @@ func (l *link) controlOnce(ctx context.Context, forceProbe bool) (out outcome) {
 		return handshakeFailure(err, "protocol", c.timing)
 	}
 	sig := c.id.signHost(client.hostHeader(), ch.Nonce)
-	authMsg, _ := json.Marshal(map[string]any{"t": "auth", "sig": sig, "dgram": true})
+	authMsg, _ := json.Marshal(map[string]any{"t": "auth", "sig": sig, "dgram": true, "p2p": true})
 	if err := write(websocket.TextMessage, authMsg); err != nil {
 		return outcome{err: err, reason: "network", network: true}
 	}
@@ -385,7 +393,8 @@ func (l *link) controlOnce(ctx context.Context, forceProbe bool) (out outcome) {
 		T            string
 		Usage        json.RawMessage
 		Capabilities struct {
-			Stream bool `json:"stream"`
+			Stream bool   `json:"stream"`
+			P2P    string `json:"p2p"`
 		} `json:"capabilities"`
 		Policy *struct {
 			Quotas struct {
@@ -399,7 +408,7 @@ func (l *link) controlOnce(ctx context.Context, forceProbe bool) (out outcome) {
 	// A relay without a daily message quota does not bill per frame (a self-hosted server); one that
 	// has a quota (the Cloudflare Workers deployment) keeps the coalescing. A hello without a policy
 	// keeps it too.
-	l.setControlMeta(viaStream, edge, hello.Capabilities.Stream,
+	l.setControlMeta(viaStream, edge, hello.Capabilities.Stream, hello.Capabilities.P2P,
 		hello.Policy != nil && hello.Policy.Quotas.HostDailyMessages == 0)
 
 	c.update(l.url, func(s *state) {
