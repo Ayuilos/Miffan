@@ -7,8 +7,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.ayuilos.miffan.data.ai.tools.WorkspaceArtifact
 import me.ayuilos.miffan.data.repository.WorkspaceRepository
+import java.io.BufferedOutputStream
 import java.io.File
 import java.security.MessageDigest
+import java.util.UUID
 
 internal suspend fun WorkspaceRepository.exportArtifactToCache(
     context: Context,
@@ -24,8 +26,23 @@ internal suspend fun WorkspaceRepository.exportArtifactToCache(
         .joinToString("") { byte -> "%02x".format(byte) }
     val directory = File(context.cacheDir, "workspace_preview/$key").apply { mkdirs() }
     val file = File(directory, safeName)
-    file.outputStream().use { output ->
-        exportRootfsArtifact(artifact.workspaceId, artifact.path, output, artifact.scopeId)
+    val part = File(directory, "$safeName.${UUID.randomUUID().toString().take(8)}.part")
+    try {
+        part.outputStream().use { raw ->
+            BufferedOutputStream(raw, 256 * 1024).use { buffered ->
+                exportRootfsArtifact(artifact.workspaceId, artifact.path, buffered, artifact.scopeId)
+                buffered.flush()
+            }
+        }
+        if (file.exists() && !part.renameTo(file)) {
+            file.delete()
+            check(part.renameTo(file)) { "Unable to finalize preview cache file" }
+        } else if (!file.exists()) {
+            check(part.renameTo(file)) { "Unable to finalize preview cache file" }
+        }
+    } catch (error: Throwable) {
+        runCatching { part.delete() }
+        throw error
     }
     file
 }

@@ -35,12 +35,15 @@ import me.ayuilos.miffan.data.repository.relay.RouteWinner
 import me.ayuilos.miffan.data.repository.relay.raceRoutes
 import me.ayuilos.miffan.data.repository.relay.relaySessionClose
 import me.ayuilos.miffan.data.repository.relay.shouldPreconnect
+import me.rerere.workspace.FileTransferProgress
 import me.rerere.workspace.RemoteRoute
+import me.rerere.workspace.RemoteTransferChannel
 import me.rerere.workspace.relay.RelayChannel
 import me.rerere.workspace.relay.RelayDatagramSession
 import me.rerere.workspace.relay.RelayEndpoint
 import me.rerere.workspace.relay.RelayException
 import me.rerere.workspace.relay.RelayIds
+import me.rerere.workspace.relay.RelayPolicy
 import me.rerere.workspace.relay.RelaySocket
 import me.ayuilos.miffan.data.repository.relay.RelayProbe
 import me.ayuilos.miffan.data.db.entity.encodeRemoteHostAddresses
@@ -255,15 +258,20 @@ class WorkspaceRepository(
         } else {
             raceRoutes(
                 direct = {
-                    tryRemoteAddresses(addresses) { address ->
+                    // The next address starts 250 ms after the previous one (or as soon as it fails), so one
+                    // that is down does not hold up the others for its whole connect timeout.
+                    val (opened, address) = me.rerere.workspace.raceRemoteAddresses(addresses, staggerMillis = 250L,
+                        close = { (lost, _) -> withContext(NonCancellable + Dispatchers.IO) { lost.close() } }) { address ->
                         val timeout = addressTimeoutMillis(host, address)
                         // Losing the race must end a blocked connect now, not at its timeout.
                         val sockets = me.rerere.workspace.CancellableSocketFactory(timeout)
                         openGuarded(onCancel = sockets::cancel) {
                             remoteTransport.open(config.copy(host = address.host, port = address.port),
                                 timeoutMillis = timeout, socketFactory = sockets)
-                        }.also { directAddress = address }
+                        } to address
                     }
+                    directAddress = address
+                    opened
                 },
                 relay = relay?.let { { openThroughRelay(host.id, relay, config, RelayChannel.CONTROL) } },
                 relayHeadStartMillis = if (host.lastViaRelay) RELAY_HEAD_START_AFTER_RELAY_MILLIS else RELAY_HEAD_START_MILLIS,
@@ -360,6 +368,30 @@ class WorkspaceRepository(
         val host = hostDao.getById(hostId) ?: return null
         val relay = host.relay?.takeIf { it.hostId == route.hostId } ?: return null
         return openThroughRelay(host.id, relay, host.config(), RelayChannel.MEDIA, sameHostAs = control)
+    }
+
+    /**
+     * Best-effort borrow of a `ch=media` SSH session rooted at [workspace]'s root for large relayed
+     * file exports. Returns null on any non-cancellation failure so the caller falls back to [control].
+     */
+    private suspend fun tryOpenRelayMediaWorkspaceSession(
+        workspace: WorkspaceEntity,
+        control: RemoteWorkspaceSession,
+    ): RemoteWorkspaceSession? {
+        val route = control.route as? RemoteRoute.Relay ?: return null
+        if (!route.socket.ready.policy.media.allowed) return null
+        val hostId = workspace.remoteHostId ?: return null
+        val root = workspace.sshRoot ?: return null
+        return try {
+            val host = hostDao.getById(hostId) ?: return null
+            val relay = host.relay?.takeIf { it.enabled && it.hostId == route.hostId } ?: return null
+            openThroughRelay(host.id, relay, host.config(root), RelayChannel.MEDIA, sameHostAs = control)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            Log.d(TAG, "Relay media channel unavailable for bulk export; falling back to control: ${error.message}")
+            null
+        }
     }
 
     /** True when [control] runs through a relay whose `media` policy and `dgram = "udp"` are enabled. */
@@ -1433,6 +1465,15 @@ class WorkspaceRepository(
         expectedTarget: WorkspaceToolTargetSnapshot? = null,
         recordOperation: Boolean = true,
         block: (RemoteWorkspaceFiles) -> T,
+    ): T = withRemoteSession(workspace, expectedTarget, recordOperation) { opened, files ->
+        runRemoteOperation(opened) { block(files) }
+    }
+
+    private suspend fun <T> withRemoteSession(
+        workspace: WorkspaceEntity,
+        expectedTarget: WorkspaceToolTargetSnapshot? = null,
+        recordOperation: Boolean = true,
+        block: suspend (RemoteWorkspaceSession, RemoteWorkspaceFiles) -> T,
     ): T {
         validateLoadedWorkspace(expectedTarget, workspace)
         val hostId = requireNotNull(workspace.remoteHostId)
@@ -1478,7 +1519,7 @@ class WorkspaceRepository(
                     it.isRemote && it.remoteHostId == hostId && it.remotePath == workspace.remotePath
                 } != true) throw WorkspaceToolTargetChangedException()
             validateWorkspaceToolTarget(expectedTarget, workspace.id)
-            val result = runRemoteOperation(opened) { block(remoteFiles(workspace, opened)) }
+            val result = block(opened, remoteFiles(workspace, opened))
             if (!recordOperation) {
                 return result
             }
@@ -2009,17 +2050,68 @@ class WorkspaceRepository(
         manager.fileSize(workspace.root, path, area, WorkspaceScope.fromNullableId(scopeId))
     }
 
+    private suspend fun exportRemoteFile(
+        workspace: WorkspaceEntity,
+        remoteTargetPath: String,
+        outputStream: OutputStream,
+        maxBytes: Long = Long.MAX_VALUE,
+        expectedSizeBytes: Long? = null,
+        expectedTarget: WorkspaceToolTargetSnapshot? = null,
+        onProgress: ((FileTransferProgress) -> Unit)? = null,
+    ) = withRemoteSession(workspace, expectedTarget) { opened, files ->
+        if (files is RemoteWorkspaceSession) {
+            val policy = (opened.route as? RemoteRoute.Relay)?.socket?.ready?.policy
+            if (policy != null && relayMediaFasterThanControl(policy)) {
+                val knownSize = expectedSizeBytes ?: runCatching {
+                    runRemoteOperation(opened) { opened.fileSize(remoteTargetPath) }
+                }.getOrNull()
+                if (knownSize != null && shouldBorrowRelayMedia(policy, knownSize)) {
+                    val mediaSession = tryOpenRelayMediaWorkspaceSession(workspace, opened)
+                    if (mediaSession != null) {
+                        val tracker = CountingWriteTracker(outputStream)
+                        try {
+                            runRemoteOperation(mediaSession) {
+                                mediaSession.exportFile(remoteTargetPath, tracker, maxBytes) { p ->
+                                    onProgress?.invoke(p.copy(relayMedia = true))
+                                }
+                            }
+                            return@withRemoteSession
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Throwable) {
+                            if (tracker.bytesWritten > 0L) throw error
+                            Log.d(TAG, "Relay media export failed before first byte; falling back to control: ${error.message}")
+                        } finally {
+                            withContext(NonCancellable + Dispatchers.IO) { runCatching { mediaSession.close() } }
+                        }
+                    }
+                }
+            }
+        }
+        runRemoteOperation(opened) {
+            files.exportFile(remoteTargetPath, outputStream, maxBytes, onProgress)
+        }
+    }
+
     suspend fun exportFile(
         id: String,
         area: WorkspaceStorageArea,
         path: String,
         outputStream: OutputStream,
         scopeId: String? = null,
+        expectedSizeBytes: Long? = null,
+        onProgress: ((FileTransferProgress) -> Unit)? = null,
     ) = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error(workspaceStrings.getString(R.string.workspace_error_workspace_not_found, id))
         if (workspace.isRemote) {
             requireRemoteFilesArea(area)
-            return@withContext withRemoteWorkspace(workspace) { it.exportFile(path, outputStream) }
+            return@withContext exportRemoteFile(
+                workspace = workspace,
+                remoteTargetPath = path,
+                outputStream = outputStream,
+                expectedSizeBytes = expectedSizeBytes,
+                onProgress = onProgress,
+            )
         }
         manager.exportFile(
             workspace.root,
@@ -2027,6 +2119,9 @@ class WorkspaceRepository(
             area,
             outputStream,
             scope = WorkspaceScope.fromNullableId(scopeId),
+            onProgress = onProgress?.let { cb ->
+                { written, total -> cb(FileTransferProgress(written, total, RemoteTransferChannel.LOCAL)) }
+            },
         )
     }
 
@@ -2056,17 +2151,32 @@ class WorkspaceRepository(
         outputStream: OutputStream,
         scopeId: String? = null,
         expectedTarget: WorkspaceToolTargetSnapshot? = null,
+        expectedSizeBytes: Long? = null,
+        onProgress: ((FileTransferProgress) -> Unit)? = null,
     ) = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error(workspaceStrings.getString(R.string.workspace_error_workspace_not_found, id))
         validateLoadedWorkspace(expectedTarget, workspace)
         validateWorkspaceToolTarget(expectedTarget, id)
-        if (workspace.isRemote) return@withContext withRemoteWorkspace(workspace, expectedTarget) {
-            it.exportFile(remotePath(workspace, path), outputStream)
-        }
+        if (workspace.isRemote) return@withContext exportRemoteFile(
+            workspace = workspace,
+            remoteTargetPath = remotePath(workspace, path),
+            outputStream = outputStream,
+            expectedSizeBytes = expectedSizeBytes,
+            expectedTarget = expectedTarget,
+            onProgress = onProgress,
+        )
         val scope = WorkspaceScope.fromNullableId(scopeId)
         manager.ensureScope(workspace.root, scope)
         validateWorkspaceToolTarget(expectedTarget, id)
-        manager.exportRootfsFile(workspace.root, path, outputStream, scope = scope)
+        manager.exportRootfsFile(
+            workspace.root,
+            path,
+            outputStream,
+            scope = scope,
+            onProgress = onProgress?.let { cb ->
+                { written, total -> cb(FileTransferProgress(written, total, RemoteTransferChannel.LOCAL)) }
+            },
+        )
     }
 
     /** Export a user-selected artifact without the smaller AI tool read limit. */
@@ -2075,11 +2185,17 @@ class WorkspaceRepository(
         path: String,
         outputStream: OutputStream,
         scopeId: String? = null,
+        expectedSizeBytes: Long? = null,
+        onProgress: ((FileTransferProgress) -> Unit)? = null,
     ) = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error(workspaceStrings.getString(R.string.workspace_error_workspace_not_found, id))
-        if (workspace.isRemote) return@withContext withRemoteWorkspace(workspace) {
-            it.exportFile(remotePath(workspace, path), outputStream)
-        }
+        if (workspace.isRemote) return@withContext exportRemoteFile(
+            workspace = workspace,
+            remoteTargetPath = remotePath(workspace, path),
+            outputStream = outputStream,
+            expectedSizeBytes = expectedSizeBytes,
+            onProgress = onProgress,
+        )
         val scope = WorkspaceScope.fromNullableId(scopeId)
         manager.ensureScope(workspace.root, scope)
         manager.exportRootfsFile(
@@ -2088,6 +2204,9 @@ class WorkspaceRepository(
             outputStream,
             maxBytes = Long.MAX_VALUE,
             scope = scope,
+            onProgress = onProgress?.let { cb ->
+                { written, total -> cb(FileTransferProgress(written, total, RemoteTransferChannel.LOCAL)) }
+            },
         )
     }
 
@@ -2290,7 +2409,7 @@ class WorkspaceRepository(
         private const val AUTH_MANAGED_KEY = "MANAGED_KEY"
         /** Relay attempts wait this long for a direct address first, or this long after the relay worked last time. */
         private const val RELAY_HEAD_START_MILLIS = 2_000L
-        private const val RELAY_HEAD_START_AFTER_RELAY_MILLIS = 800L
+        private const val RELAY_HEAD_START_AFTER_RELAY_MILLIS = 300L
         /** Relay sessions cross the border twice; R0 measured 1.5–2.6 s to open one at evening peak. */
         private const val RELAY_OPEN_TIMEOUT_MILLIS = 15_000L
         private const val RELAY_SSH_TIMEOUT_MILLIS = 25_000
@@ -2298,5 +2417,38 @@ class WorkspaceRepository(
         private val SSH_FINGERPRINT_REGEX = Regex("SHA256:[A-Za-z0-9+/]{43}")
         /** The remote files' own default import limit. */
         const val REMOTE_IMPORT_MAX_BYTES = 32L * 1024 * 1024
+        internal const val RELAY_MEDIA_FILE_THRESHOLD_BYTES = 1024L * 1024L
     }
+}
+
+internal fun relayMediaFasterThanControl(policy: RelayPolicy): Boolean {
+    if (!policy.media.allowed) return false
+    val controlKbps = policy.control.kbps
+    val mediaKbps = policy.media.kbps
+    if (controlKbps <= 0) return false
+    return mediaKbps <= 0 || mediaKbps > controlKbps
+}
+
+internal fun shouldBorrowRelayMedia(policy: RelayPolicy, fileSizeBytes: Long): Boolean =
+    fileSizeBytes >= WorkspaceRepository.RELAY_MEDIA_FILE_THRESHOLD_BYTES && relayMediaFasterThanControl(policy)
+
+private class CountingWriteTracker(private val delegate: OutputStream) : OutputStream() {
+    @Volatile var bytesWritten: Long = 0L
+        private set
+
+    override fun write(b: Int) {
+        delegate.write(b)
+        bytesWritten += 1
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (len <= 0) return
+        delegate.write(b, off, len)
+        bytesWritten += len
+    }
+
+    override fun flush() = delegate.flush()
+
+    // Never close the caller's stream; if media fails before writing, control reuses it.
+    override fun close() = delegate.flush()
 }

@@ -4,6 +4,21 @@ import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
 
+enum class RemoteTransferChannel {
+    SFTP,
+    SSH_STREAM,
+    SSH_GZIP_STREAM,
+    SPACE,
+    LOCAL,
+}
+
+data class FileTransferProgress(
+    val transferredBytes: Long,
+    val totalBytes: Long?,
+    val channel: RemoteTransferChannel = RemoteTransferChannel.SFTP,
+    val relayMedia: Boolean = false,
+)
+
 /**
  * Files, commands and terminals under one remote workspace root. Paths are relative to the root
  * (or `/workspace/...`). Implemented over SFTP/SSH by [RemoteWorkspaceSession] and inside a cua
@@ -16,6 +31,35 @@ interface RemoteWorkspaceFiles {
     fun readText(path: String, maxBytes: Long = 512 * 1024): String
     fun readBytes(path: String, maxBytes: Long = 512 * 1024): ByteArray
     fun exportFile(path: String, out: OutputStream, maxBytes: Long = Long.MAX_VALUE)
+    fun exportFile(
+        path: String,
+        out: OutputStream,
+        maxBytes: Long = Long.MAX_VALUE,
+        onProgress: ((FileTransferProgress) -> Unit)?,
+    ) {
+        if (onProgress == null) {
+            exportFile(path, out, maxBytes)
+            return
+        }
+        var written = 0L
+        val counting = object : OutputStream() {
+            override fun write(b: Int) {
+                out.write(b)
+                written += 1
+                onProgress(FileTransferProgress(written, null))
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                out.write(b, off, len)
+                written += len
+                onProgress(FileTransferProgress(written, null))
+            }
+
+            override fun flush() = out.flush()
+            override fun close() = out.flush()
+        }
+        exportFile(path, counting, maxBytes)
+    }
     fun writeText(path: String, text: String, overwrite: Boolean = true): WorkspaceFileEntry
     fun writeBytes(path: String, bytes: ByteArray, overwrite: Boolean = true): WorkspaceFileEntry
     fun importFile(

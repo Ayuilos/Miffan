@@ -513,9 +513,28 @@ internal class SpaceFilesVM(
     fun save(entry: WorkspaceFileEntry, target: Uri) {
         viewModelScope.launch {
             runCatching {
-                withContext(Dispatchers.IO) {
-                    requireNotNull(app.contentResolver.openOutputStream(target)) { "Cannot write $target" }.use { output ->
-                        repository.exportFile(workspaceId, WorkspaceStorageArea.FILES, entry.path, output)
+                var succeeded = false
+                try {
+                    withContext(Dispatchers.IO) {
+                        requireNotNull(app.contentResolver.openOutputStream(target)) { "Cannot write $target" }.use { raw ->
+                            java.io.BufferedOutputStream(raw, 256 * 1024).use { output ->
+                                repository.exportFile(
+                                    workspaceId,
+                                    WorkspaceStorageArea.FILES,
+                                    entry.path,
+                                    output,
+                                    expectedSizeBytes = entry.sizeBytes.takeIf { it > 0L },
+                                )
+                                output.flush()
+                            }
+                        }
+                    }
+                    succeeded = true
+                } finally {
+                    if (!succeeded) {
+                        withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                            me.ayuilos.miffan.data.repository.deleteIncompleteExportUri(app, target)
+                        }
                     }
                 }
             }.onSuccess { messages.tryEmit(SpaceFilesMessage.SAVED) }
@@ -541,7 +560,18 @@ internal class SpaceFilesVM(
                 val file = withContext(Dispatchers.IO) {
                     val directory = File(app.cacheDir, "space_files/${Uuid.random()}").apply { mkdirs() }
                     File(directory, entry.name).also { file ->
-                        file.outputStream().use { repository.exportFile(workspaceId, WorkspaceStorageArea.FILES, entry.path, it) }
+                        file.outputStream().use { raw ->
+                            java.io.BufferedOutputStream(raw, 256 * 1024).use { output ->
+                                repository.exportFile(
+                                    workspaceId,
+                                    WorkspaceStorageArea.FILES,
+                                    entry.path,
+                                    output,
+                                    expectedSizeBytes = entry.sizeBytes.takeIf { it > 0L },
+                                )
+                                output.flush()
+                            }
+                        }
                     }
                 }
                 fetched.emit(Fetched(file, mime, share))

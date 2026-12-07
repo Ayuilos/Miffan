@@ -74,7 +74,7 @@ internal object RemoteShell {
         return "${cwd.size}\n${code.size}\n".toByteArray(Charsets.US_ASCII) + cwd + code
     }
 
-    private fun quote(value: String) = "'" + value.replace("'", "'\\''") + "'"
+    internal fun quote(value: String) = "'" + value.replace("'", "'\\''") + "'"
 
     // Read framing from the binary stream, with no buffered reader consuming script stdin.
     // Console.In is then a UTF-8 reader of the remaining raw data. Native pipeline input is

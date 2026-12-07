@@ -15,11 +15,16 @@ import com.jcraft.jsch.SftpATTRS
 import com.jcraft.jsch.SftpException
 import com.jcraft.jsch.UIKeyboardInteractive
 import com.jcraft.jsch.UserInfo
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.io.OutputStream
+import java.io.PushbackInputStream
 import java.nio.charset.StandardCharsets
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -29,9 +34,13 @@ import java.util.Base64
 import java.util.UUID
 import java.util.Timer
 import java.util.TimerTask
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.GZIPInputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -278,6 +287,8 @@ object NativeSshWorkspaceTransport {
         val passwordAnswer = (config.authentication as? RemoteAuthentication.Password)?.let { PasswordAnswer(it.value) }
         passwordAnswer?.let(session::setUserInfo)
         socketFactory?.let(session::setSocketFactory)
+        // Raise JSch's per-channel input pipe cap from 32 KiB to 1 MiB for streaming channels.
+        session.setConfig("max_input_buffer_size", SESSION_MAX_INPUT_BUFFER_BYTES.toString())
         session.timeout = 60_000
         if (keepAlive) session.setServerAliveInterval(10_000)
         try {
@@ -297,8 +308,10 @@ object NativeSshWorkspaceTransport {
         return try {
             RemoteWorkspaceSession(session, RemoteWorkspacePath(config.remoteRoot), timeoutMillis, sftpIdleTimeoutMillis, route())
                 .also { workspace ->
-                    if (sameHostAs != null && config.remoteRoot == "/" && sameHostAs.isConnected) {
-                        workspace.adoptHost(sameHostAs)
+                    if (sameHostAs != null && sameHostAs.isConnected &&
+                        (config.remoteRoot == "/" || sameHostAs.matchesRoot(config.remoteRoot))
+                    ) {
+                        workspace.adoptHost(sameHostAs, adoptPaths = config.remoteRoot != "/")
                         return@also
                     }
                     try {
@@ -380,6 +393,17 @@ class RemoteWorkspaceSession internal constructor(
     private val verifiedDirectories = ConcurrentHashMap<String, Long>()
     private val operation = ThreadLocal<OperationHandle?>()
 
+    /**
+     * The SFTP channel kept open between file operations (opening one costs several round trips, which a
+     * relay makes slow). One operation uses it at a time; a second one meanwhile gets a channel of its
+     * own, so a stalled call never holds the others up. A channel that an operation left in doubt
+     * (timeout, cancel, any error) is closed, never reused.
+     */
+    @Volatile private var cachedSftp: ChannelSftp? = null
+    private val sftpBusy = AtomicBoolean(false)
+    private val execExportUnsupported = AtomicBoolean(false)
+    private val gzipExportUnsupported = AtomicBoolean(false)
+
     class OperationHandle internal constructor() {
         private val lock = Any()
         private var channel: Channel? = null
@@ -396,6 +420,8 @@ class RemoteWorkspaceSession internal constructor(
         internal fun release(current: Channel) = synchronized(lock) {
             if (channel === current) channel = null
         }
+
+        internal fun isCancelled(): Boolean = synchronized(lock) { cancelled }
 
         fun cancel() = synchronized(lock) {
             cancelled = true
@@ -422,10 +448,13 @@ class RemoteWorkspaceSession internal constructor(
         private set
     val supportsInteractiveTerminal: Boolean get() = platform.supportsInteractiveTerminal
 
+    internal fun matchesRoot(requestedRoot: String): Boolean = paths.matches(requestedRoot)
+
     /** Takes [other]'s platform and home: the same computer, already checked on that session. */
-    internal fun adoptHost(other: RemoteWorkspaceSession) {
+    internal fun adoptHost(other: RemoteWorkspaceSession, adoptPaths: Boolean = false) {
         platform = other.platform
         homeDirectory = other.homeDirectory
+        if (adoptPaths) paths = other.paths
     }
 
     internal fun verifyRoot() = withSftp { sftp, _ ->
@@ -495,7 +524,9 @@ class RemoteWorkspaceSession internal constructor(
         }
         checkOpen()
         val budget = AtomicInteger(maxOutputBytes)
-        val stdout = LimitedOutputStream(budget)
+        // JSch closes the output stream when the command's output ends.
+        val outputEnded = java.util.concurrent.CountDownLatch(1)
+        val stdout = LimitedOutputStream(budget) { outputEnded.countDown() }
         val stderr = LimitedOutputStream(budget)
         val channel = session.openChannel("exec") as ChannelExec
         register(channel)
@@ -509,12 +540,20 @@ class RemoteWorkspaceSession internal constructor(
             channel.setInputStream(request.stdin)
             channel.connect(channelTimeoutMillis)
             val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
+            var settleSpins = 0
             while (!channel.isClosed) {
-                if (System.nanoTime() >= deadline) {
+                val remainMs = (deadline - System.nanoTime()) / 1_000_000L
+                if (remainMs <= 0L) {
                     timedOut = true
                     break
                 }
-                Thread.sleep(20)
+                if (outputEnded.count > 0L) {
+                    // Woken by the output ending, not by a 20 ms poll.
+                    outputEnded.await(minOf(remainMs, 20L), java.util.concurrent.TimeUnit.MILLISECONDS)
+                } else {
+                    // The output ended; the channel's close and exit status normally follow at once.
+                    Thread.sleep(if (++settleSpins <= 20) 1L else 20L)
+                }
             }
             result = WorkspaceCommandResult(
                 exitCode = if (timedOut) -1 else channel.exitStatus,
@@ -693,13 +732,260 @@ class RemoteWorkspaceSession internal constructor(
         return output.toByteArray()
     }
 
-    override fun exportFile(path: String, out: OutputStream, maxBytes: Long) {
+    override fun exportFile(path: String, out: OutputStream, maxBytes: Long) =
+        exportFile(path, out, maxBytes, onProgress = null)
+
+    override fun exportFile(
+        path: String,
+        out: OutputStream,
+        maxBytes: Long,
+        onProgress: ((FileTransferProgress) -> Unit)?,
+    ) {
         require(maxBytes >= 0)
+        var fastTarget: Pair<String, Long>? = null
         withSftp { sftp, progress ->
             val absolute = paths.absolute(path)
             val attrs = requireSafePath(sftp, absolute, expectFile = true)
             require(attrs.size <= maxBytes) { "Remote file exceeds read limit" }
-            sftp.get(absolute, progress).use { input -> copyBounded(input, out, maxBytes) }
+            if (platform == RemotePlatform.POSIX &&
+                attrs.size >= FAST_STREAM_THRESHOLD_BYTES &&
+                !execExportUnsupported.get()
+            ) {
+                fastTarget = absolute to attrs.size
+            } else {
+                exportViaSftpChannel(sftp, progress, absolute, attrs.size, out, maxBytes, onProgress)
+            }
+        }
+        val (absolute, totalBytes) = fastTarget ?: return
+        if (tryStreamExportPosix(absolute, totalBytes, out, maxBytes, onProgress)) return
+        withSftp { sftp, progress ->
+            exportViaSftpChannel(sftp, progress, absolute, totalBytes, out, maxBytes, onProgress)
+        }
+    }
+
+    private fun exportViaSftpChannel(
+        sftp: ChannelSftp,
+        progress: SftpIdleGuard,
+        absolute: String,
+        totalBytes: Long,
+        out: OutputStream,
+        maxBytes: Long,
+        onProgress: ((FileTransferProgress) -> Unit)?,
+    ) {
+        val buffered = BufferedOutputStream(out, EXPORT_BUFFER_BYTES)
+        val sink = BoundedProgressOutputStream(
+            delegate = buffered,
+            maxBytes = maxBytes,
+            totalBytes = totalBytes,
+            channel = RemoteTransferChannel.SFTP,
+            onActivity = progress::touch,
+            onProgress = onProgress,
+        )
+        sink.emitStart()
+        try {
+            // Passing no SftpProgressMonitor avoids JSch's extra _stat RPC; BoundedProgressOutputStream
+            // touches SftpIdleGuard and reports progress directly on every write.
+            sftp.get(absolute, sink)
+        } catch (error: SftpException) {
+            sink.error.get()?.let { throw it }
+            throw error
+        }
+        buffered.flush()
+        sink.emitFinished()
+    }
+
+    private enum class PosixStreamOutcome { DONE, FALLBACK }
+
+    private fun tryStreamExportPosix(
+        absolute: String,
+        totalBytes: Long,
+        out: OutputStream,
+        maxBytes: Long,
+        onProgress: ((FileTransferProgress) -> Unit)?,
+    ): Boolean {
+        if (!isAlreadyCompressedFileName(absolute) && !gzipExportUnsupported.get()) {
+            if (streamExportPosixGzip(absolute, totalBytes, out, maxBytes, onProgress) == PosixStreamOutcome.DONE) {
+                return true
+            }
+        }
+        return streamExportPosixRaw(absolute, totalBytes, out, maxBytes, onProgress) == PosixStreamOutcome.DONE
+    }
+
+    private fun streamExportPosixGzip(
+        absolute: String,
+        totalBytes: Long,
+        out: OutputStream,
+        maxBytes: Long,
+        onProgress: ((FileTransferProgress) -> Unit)?,
+    ): PosixStreamOutcome {
+        checkOpen()
+        val quoted = RemoteShell.quote(absolute)
+        val command = "test ! -L $quoted && test -f $quoted || exit $SYMLINK_EXIT_CODE; exec gzip -1 -c -- $quoted"
+        val channel = session.openChannel("exec") as ChannelExec
+        ChannelWindow.widen(channel, EXPORT_STREAM_WINDOW_BYTES, STREAM_PACKET_BYTES)
+        register(channel)
+        val stderr = LimitedOutputStream(AtomicInteger(4096))
+        return SftpIdleGuard(sftpIdleTimeoutMillis, channel::disconnect).run { progress ->
+            try {
+                channel.setCommand(command)
+                channel.setErrStream(stderr)
+                channel.setInputStream(null)
+                val rawIn = channel.inputStream
+                channel.connect(channelTimeoutMillis)
+                progress.touch()
+
+                val pushback = PushbackInputStream(BufferedInputStream(rawIn, 64 * 1024), 2)
+                val magic = ByteArray(2)
+                var headerRead = 0
+                while (headerRead < 2) {
+                    if (Thread.currentThread().isInterrupted || operation.get()?.isCancelled() == true) {
+                        throw InterruptedIOException("Remote file export cancelled")
+                    }
+                    val count = pushback.read(magic, headerRead, 2 - headerRead)
+                    if (count < 0) break
+                    headerRead += count
+                }
+                if (headerRead < 2 || magic[0] != 0x1f.toByte() || magic[1] != 0x8b.toByte()) {
+                    awaitChannelClosed(channel, maxWaitMillis = 2_000L)
+                    val code = channel.exitStatus
+                    if (code == SYMLINK_EXIT_CODE) {
+                        throw IllegalArgumentException("Refusing symbolic link in remote workspace path: $absolute")
+                    }
+                    if (operation.get()?.isCancelled() == true || Thread.currentThread().isInterrupted) {
+                        throw InterruptedIOException("Remote file export cancelled")
+                    }
+                    if (code == 126 || code == 127) gzipExportUnsupported.set(true)
+                    return@run PosixStreamOutcome.FALLBACK
+                }
+
+                pushback.unread(magic, 0, 2)
+                val buffered = BufferedOutputStream(out, EXPORT_BUFFER_BYTES)
+                val sink = BoundedProgressOutputStream(
+                    delegate = buffered,
+                    maxBytes = maxBytes,
+                    totalBytes = totalBytes,
+                    channel = RemoteTransferChannel.SSH_GZIP_STREAM,
+                    onActivity = progress::touch,
+                    onProgress = onProgress,
+                )
+                sink.emitStart()
+                GZIPInputStream(pushback, 64 * 1024).use { gzipIn ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        if (Thread.currentThread().isInterrupted || operation.get()?.isCancelled() == true) {
+                            throw InterruptedIOException("Remote file export cancelled")
+                        }
+                        val count = gzipIn.read(buffer)
+                        if (count < 0) break
+                        if (count > 0) sink.write(buffer, 0, count)
+                    }
+                }
+                buffered.flush()
+                awaitChannelClosed(channel, maxWaitMillis = 2_000L)
+                val code = channel.exitStatus
+                when {
+                    code == 0 -> {
+                        sink.emitFinished()
+                        PosixStreamOutcome.DONE
+                    }
+                    code == SYMLINK_EXIT_CODE ->
+                        throw IllegalArgumentException("Refusing symbolic link in remote workspace path: $absolute")
+                    sink.written == 0L && operation.get()?.isCancelled() != true && !Thread.currentThread().isInterrupted -> {
+                        if (code == 126 || code == 127) gzipExportUnsupported.set(true)
+                        PosixStreamOutcome.FALLBACK
+                    }
+                    else -> throw IOException("Remote gzip stream failed (exit $code): ${stderr.text().trim()}")
+                }
+            } finally {
+                channel.disconnect()
+                unregister(channel)
+            }
+        }
+    }
+
+    private fun streamExportPosixRaw(
+        absolute: String,
+        totalBytes: Long,
+        out: OutputStream,
+        maxBytes: Long,
+        onProgress: ((FileTransferProgress) -> Unit)?,
+    ): PosixStreamOutcome {
+        checkOpen()
+        val quoted = RemoteShell.quote(absolute)
+        val command = "test ! -L $quoted && test -f $quoted || exit $SYMLINK_EXIT_CODE; exec cat -- $quoted"
+        val channel = session.openChannel("exec") as ChannelExec
+        ChannelWindow.widen(channel, EXPORT_STREAM_WINDOW_BYTES, STREAM_PACKET_BYTES)
+        register(channel)
+        val stderr = LimitedOutputStream(AtomicInteger(4096))
+        val outputEnded = CountDownLatch(1)
+        val buffered = BufferedOutputStream(out, EXPORT_BUFFER_BYTES)
+        return SftpIdleGuard(sftpIdleTimeoutMillis, channel::disconnect).run { progress ->
+            try {
+                val sink = BoundedProgressOutputStream(
+                    delegate = buffered,
+                    maxBytes = maxBytes,
+                    totalBytes = totalBytes,
+                    channel = RemoteTransferChannel.SSH_STREAM,
+                    onActivity = progress::touch,
+                    onProgress = onProgress,
+                    onFatalError = {
+                        runCatching { channel.disconnect() }
+                        outputEnded.countDown()
+                    },
+                    onCloseFlushDone = { outputEnded.countDown() },
+                    rethrowOnError = false,
+                )
+                channel.setCommand(command)
+                channel.setOutputStream(sink)
+                channel.setErrStream(stderr)
+                channel.setInputStream(null)
+                channel.connect(channelTimeoutMillis)
+                progress.touch()
+                sink.emitStart()
+
+                var settleSpins = 0
+                while (!channel.isClosed && sink.error.get() == null) {
+                    if (Thread.currentThread().isInterrupted || operation.get()?.isCancelled() == true) {
+                        channel.disconnect()
+                        throw InterruptedIOException("Remote file export cancelled")
+                    }
+                    if (outputEnded.count > 0L) {
+                        outputEnded.await(20L, TimeUnit.MILLISECONDS)
+                    } else {
+                        Thread.sleep(if (++settleSpins <= 20) 1L else 20L)
+                    }
+                }
+                sink.error.get()?.let { throw it }
+                buffered.flush()
+                val code = channel.exitStatus
+                when {
+                    code == 0 -> {
+                        sink.emitFinished()
+                        PosixStreamOutcome.DONE
+                    }
+                    code == SYMLINK_EXIT_CODE ->
+                        throw IllegalArgumentException("Refusing symbolic link in remote workspace path: $absolute")
+                    operation.get()?.isCancelled() == true || Thread.currentThread().isInterrupted ->
+                        throw InterruptedIOException("Remote file export cancelled")
+                    sink.written == 0L -> {
+                        if (code == 126 || code == 127) execExportUnsupported.set(true)
+                        PosixStreamOutcome.FALLBACK
+                    }
+                    else -> throw IOException("Remote file stream failed (exit $code): ${stderr.text().trim()}")
+                }
+            } finally {
+                channel.disconnect()
+                unregister(channel)
+            }
+        }
+    }
+
+    private fun awaitChannelClosed(channel: Channel, maxWaitMillis: Long) {
+        val deadline = System.nanoTime() + maxWaitMillis * 1_000_000L
+        var spins = 0
+        while (!channel.isClosed && System.nanoTime() < deadline) {
+            if (Thread.currentThread().isInterrupted) break
+            Thread.sleep(if (++spins <= 20) 1L else 20L)
         }
     }
 
@@ -731,7 +1017,7 @@ class RemoteWorkspaceSession internal constructor(
                 var previousMoved = false
                 stagingPending = true
                 sftp.put(BoundedInputStream(input, maxBytes), staging, progress, ChannelSftp.OVERWRITE)
-                requireSafePath(sftp, staging, expectFile = true)
+                requireSafeLeaf(sftp, staging, expectFile = true)
                 if (existing != null) {
                     if (platform == RemotePlatform.POSIX) sftp.chmod(existing.permissions and 0x1FF, staging)
                     sftp.rename(absolute, backup)
@@ -745,7 +1031,7 @@ class RemoteWorkspaceSession internal constructor(
                     throw error
                 }
                 if (previousMoved) sftp.rm(backup)
-                entry(relative, requireSafePath(sftp, absolute, expectFile = true))
+                entry(relative, requireSafeLeaf(sftp, absolute, expectFile = true))
             }
         } finally {
             // A failed streaming put can leave unread SFTP replies and an open file handle.
@@ -753,7 +1039,7 @@ class RemoteWorkspaceSession internal constructor(
             if (stagingPending) runCatching {
                 withSftp { sftp, _ ->
                     if (optionalAttrs(sftp, staging) != null) {
-                        requireSafePath(sftp, staging, expectFile = true)
+                        requireSafeLeaf(sftp, staging, expectFile = true)
                         sftp.rm(staging)
                     }
                 }
@@ -782,7 +1068,7 @@ class RemoteWorkspaceSession internal constructor(
         ensureParents(sftp, destination)
         val existing = optionalAttrs(sftp, destination)
         require(existing == null || overwrite) { "Remote destination exists: $to" }
-        if (existing != null) requireSafePath(sftp, destination)
+        if (existing != null) require(!existing.isLink) { "Refusing symbolic link in remote workspace path: $destination" }
         val backup = "$destination.miffan-backup-${UUID.randomUUID()}"
         if (existing != null) sftp.rename(destination, backup)
         try {
@@ -802,6 +1088,7 @@ class RemoteWorkspaceSession internal constructor(
         if (closed.compareAndSet(false, true)) {
             idleKeepAlive?.cancel(false)
             activeChannels.values.forEach { runCatching { it.disconnect() } }
+            cachedSftp?.let { cached -> cachedSftp = null; runCatching { cached.disconnect() } }
             session.disconnect()
         }
     }
@@ -824,9 +1111,54 @@ class RemoteWorkspaceSession internal constructor(
 
     private fun checkOpen() = check(isConnected) { "Remote workspace is disconnected" }
 
+    private fun openConfiguredSftp(): ChannelSftp {
+        val channel = session.openChannel("sftp") as ChannelSftp
+        // The same wide window as forwarded streams, and more requests in flight per read or write.
+        ChannelWindow.widen(channel, STREAM_WINDOW_BYTES, STREAM_PACKET_BYTES)
+        channel.setBulkRequests(SFTP_BULK_REQUESTS)
+        return channel
+    }
+
     private fun <T> withSftp(block: (ChannelSftp, SftpIdleGuard) -> T): T {
         checkOpen()
-        val channel = session.openChannel("sftp") as ChannelSftp
+        if (!sftpBusy.compareAndSet(false, true)) return withTemporarySftp(block)
+        try {
+            var channel = cachedSftp
+            if (channel != null && (!channel.isConnected || channel.isClosed)) {
+                runCatching { channel.disconnect() }
+                cachedSftp = null
+                channel = null
+            }
+            val fresh = channel == null
+            val sftp = channel ?: openConfiguredSftp()
+            register(sftp)
+            var healthy = false
+            try {
+                val result = SftpIdleGuard(sftpIdleTimeoutMillis, sftp::disconnect).run { progress ->
+                    if (fresh) {
+                        sftp.connect(channelTimeoutMillis)
+                        cachedSftp = sftp
+                    }
+                    progress.touch()
+                    block(sftp, progress)
+                }
+                healthy = true
+                return result
+            } finally {
+                if (!healthy || !sftp.isConnected || sftp.isClosed || closed.get()) {
+                    runCatching { sftp.disconnect() }
+                    if (cachedSftp === sftp) cachedSftp = null
+                }
+                unregister(sftp)
+            }
+        } finally {
+            sftpBusy.set(false)
+        }
+    }
+
+    /** A channel for one operation, while the kept one is in use by another. */
+    private fun <T> withTemporarySftp(block: (ChannelSftp, SftpIdleGuard) -> T): T {
+        val channel = openConfiguredSftp()
         register(channel)
         return SftpIdleGuard(sftpIdleTimeoutMillis, channel::disconnect).run { progress ->
             try {
@@ -870,6 +1202,17 @@ class RemoteWorkspaceSession internal constructor(
         }
     }
 
+    /**
+     * For a path whose parent directories were just checked below the root (by [ensureParents], or an
+     * earlier [requireSafePath] of its parent): refuses a link at the path itself with one `lstat`.
+     */
+    private fun requireSafeLeaf(sftp: ChannelSftp, absolute: String, expectFile: Boolean = false): SftpATTRS {
+        val attrs = sftp.lstat(absolute)
+        require(!attrs.isLink) { "Refusing symbolic link in remote workspace path: $absolute" }
+        if (expectFile) require(attrs.isReg) { "Remote path is not a regular file: $absolute" }
+        return attrs
+    }
+
     private fun optionalAttrs(sftp: ChannelSftp, absolute: String): SftpATTRS? = try {
         sftp.lstat(absolute)
     } catch (error: SftpException) {
@@ -900,7 +1243,9 @@ class RemoteWorkspaceSession internal constructor(
         require(recursive || present.isEmpty()) { "Remote directory is not empty" }
         present.forEach { child ->
             val childPath = "$absolute/${child.filename}"
-            val attrs = requireSafePath(sftp, childPath)
+            // `absolute` was checked from the root by the caller, so each child needs only its own check.
+            require(!child.attrs.isLink) { "Refusing symbolic link in remote workspace path: $childPath" }
+            val attrs = requireSafeLeaf(sftp, childPath)
             if (attrs.isDir) removeDirectory(sftp, childPath, true) else sftp.rm(childPath)
         }
         sftp.rmdir(absolute)
@@ -1049,7 +1394,7 @@ private class FingerprintHostKeyRepository(private val trusted: String?, private
     override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
 }
 
-private class LimitedOutputStream(private val budget: AtomicInteger) : OutputStream() {
+private class LimitedOutputStream(private val budget: AtomicInteger, private val onClose: (() -> Unit)? = null) : OutputStream() {
     private val output = ByteArrayOutputStream()
     @Volatile var truncated: Boolean = false
         private set
@@ -1064,6 +1409,10 @@ private class LimitedOutputStream(private val budget: AtomicInteger) : OutputStr
         val allowed = budget.getAndUpdate { (it - length).coerceAtLeast(0) }.coerceAtMost(length)
         output.write(bytes, offset, allowed)
         if (allowed < length) truncated = true
+    }
+
+    override fun close() {
+        onClose?.invoke()
     }
 
     @Synchronized fun text(): String = output.toString(StandardCharsets.UTF_8.name())
@@ -1086,17 +1435,104 @@ private class BoundedInputStream(input: InputStream, private val maxBytes: Long)
     }
 }
 
-private fun copyBounded(input: InputStream, output: OutputStream, maxBytes: Long) {
-    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-    var total = 0L
-    while (true) {
-        val count = input.read(buffer)
-        if (count < 0) return
-        total += count
-        require(total <= maxBytes) { "Remote download exceeds limit" }
-        output.write(buffer, 0, count)
+private class BoundedProgressOutputStream(
+    private val delegate: OutputStream,
+    private val maxBytes: Long,
+    private val totalBytes: Long?,
+    private val channel: RemoteTransferChannel,
+    private val onActivity: () -> Unit,
+    private val onProgress: ((FileTransferProgress) -> Unit)?,
+    private val onFatalError: (() -> Unit)? = null,
+    private val onCloseFlushDone: (() -> Unit)? = null,
+    private val rethrowOnError: Boolean = true,
+) : OutputStream() {
+    @Volatile var written: Long = 0L
+        private set
+    val error = AtomicReference<Throwable?>(null)
+    private var lastReportedBytes = 0L
+    private var lastReportedNanos = System.nanoTime()
+
+    fun emitStart() {
+        onProgress?.invoke(FileTransferProgress(0L, totalBytes, channel))
+    }
+
+    fun emitFinished() {
+        onProgress?.invoke(FileTransferProgress(written, totalBytes, channel))
+    }
+
+    override fun write(b: Int) {
+        write(byteArrayOf(b.toByte()), 0, 1)
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (len <= 0 || error.get() != null) return
+        val next = written + len
+        if (next > maxBytes) {
+            fail(IllegalArgumentException("Remote download exceeds limit"))
+            return
+        }
+        try {
+            delegate.write(b, off, len)
+        } catch (t: Throwable) {
+            fail(t)
+            return
+        }
+        written = next
+        onActivity()
+        val callback = onProgress ?: return
+        val now = System.nanoTime()
+        if (written - lastReportedBytes >= PROGRESS_REPORT_STEP_BYTES || now - lastReportedNanos >= PROGRESS_REPORT_INTERVAL_NANOS) {
+            lastReportedBytes = written
+            lastReportedNanos = now
+            callback(FileTransferProgress(written, totalBytes, channel))
+        }
+    }
+
+    override fun flush() {
+        if (error.get() != null) return
+        try {
+            delegate.flush()
+        } catch (t: Throwable) {
+            fail(t)
+        }
+    }
+
+    override fun close() {
+        // Never close the caller's underlying OutputStream; only flush buffered bytes and signal EOF.
+        try {
+            if (error.get() == null) delegate.flush()
+        } catch (t: Throwable) {
+            error.compareAndSet(null, t)
+        } finally {
+            onCloseFlushDone?.invoke()
+        }
+    }
+
+    private fun fail(t: Throwable) {
+        error.compareAndSet(null, t)
+        onFatalError?.invoke()
+        if (rethrowOnError) throw t
     }
 }
+
+internal fun isAlreadyCompressedFileName(path: String): Boolean {
+    val name = path.substringAfterLast('/')
+    val dot = name.lastIndexOf('.')
+    if (dot <= 0 || dot == name.lastIndex) return false
+    return name.substring(dot + 1).lowercase() in ALREADY_COMPRESSED_EXTENSIONS
+}
+
+private val ALREADY_COMPRESSED_EXTENSIONS = setOf(
+    "apk", "aab", "xapk", "apks", "apkm", "ipa",
+    "zip", "jar", "war", "ear", "whl", "egg",
+    "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "tzst", "lz4", "lzma", "7z", "rar", "br", "cab", "deb", "rpm", "dmg", "pkg",
+    "jpg", "jpeg", "png", "gif", "webp", "avif", "heic", "heif", "jxl",
+    "mp4", "m4v", "mkv", "mov", "webm", "avi", "flv", "ts", "m2ts",
+    "mp3", "m4a", "aac", "ogg", "opus", "flac", "wma",
+    "woff", "woff2",
+    "pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub",
+    "parquet", "orc",
+)
 
 private const val MAX_LIST_ENTRIES = 500
 
@@ -1105,7 +1541,19 @@ private const val STALL_CHECK_MILLIS = 5_000
 
 /** Receive window for forwarded streams: 4 MiB keeps a LAN or Tailscale link full (128 KiB managed ~4 MB/s). */
 private const val STREAM_WINDOW_BYTES = 4 * 1024 * 1024
+/** Receive window for bulk unidirectional file export streams. */
+private const val EXPORT_STREAM_WINDOW_BYTES = 8 * 1024 * 1024
 private const val STREAM_PACKET_BYTES = 32 * 1024
+/** JSch per-channel PipedInputStream cap (default is 32 KiB). */
+private const val SESSION_MAX_INPUT_BUFFER_BYTES = 1024 * 1024
+/** SFTP read/write requests kept in flight (JSch's default is 16). */
+private const val SFTP_BULK_REQUESTS = 64
+/** Minimum file size to switch POSIX exports from SFTP to unidirectional SSH streaming. */
+private const val FAST_STREAM_THRESHOLD_BYTES = 512L * 1024
+private const val EXPORT_BUFFER_BYTES = 256 * 1024
+private const val SYMLINK_EXIT_CODE = 66
+private const val PROGRESS_REPORT_STEP_BYTES = 64L * 1024
+private const val PROGRESS_REPORT_INTERVAL_NANOS = 100_000_000L
 
 /** How long a checked working directory is trusted before [RemoteWorkspaceSession.execute] checks it again. */
 private const val DIRECTORY_CHECK_TTL_NANOS = 60_000_000_000L

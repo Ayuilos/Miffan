@@ -105,6 +105,7 @@ val viewModelModule = module {
             repository = get(),
             skillManager = get(),
             workspaceStrings = get<android.content.Context>().resources,
+            transferManager = get(),
         )
     }
     viewModel<RemoteScreenVM> {

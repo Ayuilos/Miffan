@@ -222,4 +222,62 @@ class WorkspaceDetailVMTest {
             Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun `filterWorkspaceEntries matches case-insensitively across whitespace tokens`() {
+        val entries = listOf(
+            entry("app/build/outputs/apk/debug/app-arm64-v8a-debug.apk"),
+            entry("app/build/outputs/apk/debug/app-universal-debug.apk"),
+            entry("README.md"),
+        )
+        assertEquals(entries, filterWorkspaceEntries(entries, ""))
+        assertEquals(entries, filterWorkspaceEntries(entries, "   "))
+        assertEquals(listOf(entries[0]), filterWorkspaceEntries(entries, "ARM64 apk"))
+        assertEquals(listOf(entries[0], entries[1]), filterWorkspaceEntries(entries, "debug"))
+        assertTrue(filterWorkspaceEntries(entries, "nonexistent").isEmpty())
+    }
+
+    @Test
+    fun `locateFile switches directory, clears search, and skips reload when already in target folder`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val repository = repository()
+            val apkDir = "app/build/outputs/apk/debug"
+            val apkEntry = entry("$apkDir/app-arm64-v8a-debug.apk")
+            coEvery { repository.listFiles("ws", WorkspaceStorageArea.FILES, "", null) } returns listOf(
+                WorkspaceFileEntry(path = "app", name = "app", isDirectory = true, sizeBytes = 0, updatedAt = 1),
+            )
+            coEvery { repository.listFiles("ws", WorkspaceStorageArea.FILES, apkDir, null) } returns listOf(apkEntry)
+
+            val vm = WorkspaceDetailVM(
+                WorkspaceDetailArgs("ws"),
+                repository, mockk<SkillManager>(), mockk(relaxed = true),
+            )
+            runCurrent()
+            vm.updateSearchQuery("app")
+            assertEquals("app", vm.state.value.searchQuery)
+
+            vm.locateFile(WorkspaceStorageArea.FILES, apkDir, "app-arm64-v8a-debug.apk")
+            runCurrent()
+            assertEquals(apkDir, vm.state.value.path)
+            assertEquals("", vm.state.value.searchQuery)
+            assertEquals("app-arm64-v8a-debug.apk", vm.state.value.highlightedFileName)
+            assertEquals(listOf(apkEntry), vm.state.value.entries)
+            coVerify(exactly = 1) { repository.listFiles("ws", WorkspaceStorageArea.FILES, apkDir, null) }
+
+            // Locating again inside the same folder clears search and updates highlight without reloading.
+            vm.updateSearchQuery("debug")
+            vm.locateFile(WorkspaceStorageArea.FILES, apkDir, "app-arm64-v8a-debug.apk")
+            runCurrent()
+            assertEquals("", vm.state.value.searchQuery)
+            assertEquals("app-arm64-v8a-debug.apk", vm.state.value.highlightedFileName)
+            coVerify(exactly = 1) { repository.listFiles("ws", WorkspaceStorageArea.FILES, apkDir, null) }
+
+            vm.goUp()
+            assertEquals("", vm.state.value.searchQuery)
+            assertEquals(null, vm.state.value.highlightedFileName)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
 }

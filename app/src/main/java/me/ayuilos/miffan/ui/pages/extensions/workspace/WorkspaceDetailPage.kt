@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,13 +19,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -39,7 +43,10 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
+import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,6 +57,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,7 +68,17 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.text.format.Formatter
+import com.dokar.sonner.ToastType
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import me.rerere.hugeicons.stroke.ArrowLeft01
+import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Search01
+import me.ayuilos.miffan.data.repository.WorkspaceFileTransfer
+import me.ayuilos.miffan.data.repository.WorkspaceFileTransferEvent
+import me.ayuilos.miffan.data.repository.WorkspaceTransferKind
+import me.ayuilos.miffan.ui.context.LocalToaster
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowTurnBackward
 import me.rerere.hugeicons.stroke.Bash
@@ -124,6 +143,7 @@ fun WorkspaceDetailPage(
     openFiles: Boolean = false,
     scopeId: String? = null,
     scopeName: String? = null,
+    initialHighlightFile: String? = null,
 ) {
     val workspaceStrings = LocalResources.current
     val navController = LocalNavController.current
@@ -136,6 +156,7 @@ fun WorkspaceDetailPage(
                 scopeName = scopeName,
                 initialArea = requestedArea,
                 initialPath = requestedPath,
+                initialHighlightFile = initialHighlightFile,
             ))
         }
     )
@@ -145,6 +166,8 @@ fun WorkspaceDetailPage(
     val remoteHostStates by vm.remoteHostStates.collectAsStateWithLifecycle()
     val remoteWorkspaceStates by vm.remoteWorkspaceStates.collectAsStateWithLifecycle()
     val remoteConnectionStates by vm.remoteConnectionStates.collectAsStateWithLifecycle()
+    val transfers by vm.transfers.collectAsStateWithLifecycle()
+    val toaster = LocalToaster.current
     val repository: WorkspaceRepository = koinInject()
     val lifecycleOwner = LocalLifecycleOwner.current
     var connectionGeneration by remember(id) { mutableIntStateOf(0) }
@@ -161,7 +184,48 @@ fun WorkspaceDetailPage(
     var deleteTarget by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
     var showInstallDialog by remember { mutableStateOf(false) }
     var showHostVerification by remember { mutableStateOf(false) }
+    var searchActive by remember(id) { mutableStateOf(false) }
     val context = LocalContext.current
+    LaunchedEffect(state.area, state.path) {
+        searchActive = false
+    }
+    LaunchedEffect(vm) {
+        vm.locateRequests.collect { request ->
+            searchActive = false
+            vm.locateFile(request.area, request.directoryPath, request.fileName)
+            scope.launch { pagerState.animateScrollToPage(FILES_PAGE) }
+        }
+    }
+    LaunchedEffect(vm) {
+        vm.transferEvents.collect { event ->
+            when (event) {
+                is WorkspaceFileTransferEvent.Completed -> {
+                    if (event.transfer.kind == WorkspaceTransferKind.EXPORT) {
+                        val size = Formatter.formatShortFileSize(
+                            context,
+                            event.transfer.totalBytes ?: event.transfer.transferredBytes,
+                        )
+                        toaster.show(
+                            workspaceStrings.getString(
+                                R.string.workspace_transfer_completed_toast,
+                                event.transfer.fileName,
+                                size,
+                            ),
+                            type = ToastType.Success,
+                        )
+                    }
+                }
+                is WorkspaceFileTransferEvent.Failed -> {
+                    toaster.show(
+                        event.transfer.errorMessage
+                            ?: workspaceStrings.getString(R.string.workspace_export_files_failed),
+                        type = ToastType.Error,
+                    )
+                }
+                is WorkspaceFileTransferEvent.Cancelled -> Unit
+            }
+        }
+    }
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -191,8 +255,13 @@ fun WorkspaceDetailPage(
         if (openFiles || initialArea != null || initialPath != null) pagerState.scrollToPage(FILES_PAGE)
     }
 
-    BackHandler(enabled = pagerState.currentPage == FILES_PAGE && state.path.isNotBlank()) {
-        vm.goUp()
+    BackHandler(enabled = pagerState.currentPage == FILES_PAGE && (searchActive || state.searchQuery.isNotBlank() || state.path.isNotBlank())) {
+        if (searchActive || state.searchQuery.isNotBlank()) {
+            searchActive = false
+            vm.updateSearchQuery("")
+        } else {
+            vm.goUp()
+        }
     }
 
     Scaffold(
@@ -341,7 +410,22 @@ fun WorkspaceDetailPage(
 
                 FILES_PAGE -> WorkspaceFilesPage(
                     state = state,
+                    transfers = transfers,
+                    searchActive = searchActive,
                     contentPadding = PaddingValues(),
+                    onSearchActiveChange = { active ->
+                        searchActive = active
+                        if (!active) vm.updateSearchQuery("")
+                    },
+                    onCancelTransfer = vm::cancelTransfer,
+                    onDismissTransfer = vm::dismissTransfer,
+                    onOpenTransferLocation = { transfer ->
+                        searchActive = false
+                        vm.locateFile(transfer.area, transfer.directoryPath, transfer.fileName)
+                        scope.launch { pagerState.animateScrollToPage(FILES_PAGE) }
+                    },
+                    onSearchQueryChange = vm::updateSearchQuery,
+                    onClearHighlight = vm::clearHighlight,
                     onSelectArea = vm::selectArea,
                     onRetry = vm::refresh,
                     onCheckHost = { showHostVerification = true },
@@ -897,7 +981,15 @@ private fun InstallRootfsDialog(
 @Composable
 private fun WorkspaceFilesPage(
     state: WorkspaceDetailState,
+    transfers: List<WorkspaceFileTransfer>,
+    searchActive: Boolean,
     contentPadding: PaddingValues,
+    onSearchActiveChange: (Boolean) -> Unit,
+    onCancelTransfer: (String) -> Unit,
+    onDismissTransfer: (String) -> Unit,
+    onOpenTransferLocation: (WorkspaceFileTransfer) -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onClearHighlight: () -> Unit,
     onSelectArea: (WorkspaceStorageArea) -> Unit,
     onRetry: () -> Unit,
     onCheckHost: () -> Unit,
@@ -908,58 +1000,133 @@ private fun WorkspaceFilesPage(
     onShare: (WorkspaceFileEntry) -> Unit,
 ) {
     val workspaceStrings = LocalResources.current
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = contentPadding + PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        if (state.workspace?.isRemote == false) {
-            item {
+    val listState = rememberLazyListState()
+    val filteredEntries = remember(state.entries, state.searchQuery) {
+        filterWorkspaceEntries(state.entries, state.searchQuery)
+    }
+    val showAreaSelector = state.workspace?.isRemote == false
+    val showTransfers = transfers.isNotEmpty()
+    val headerCount = (if (showTransfers) 1 else 0) +
+        (if (state.loading) 1 else 0) +
+        (if (state.error != null) 1 else 0)
+
+    LaunchedEffect(state.highlightedFileName, state.loading, filteredEntries) {
+        val target = state.highlightedFileName ?: return@LaunchedEffect
+        if (state.loading) return@LaunchedEffect
+        val index = filteredEntries.indexOfFirst { it.name == target }
+        if (index >= 0) {
+            listState.animateScrollToItem(headerCount + index)
+            delay(2_500L)
+            onClearHighlight()
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (showAreaSelector) {
                 WorkspaceAreaSelector(selected = state.area, onSelected = onSelectArea)
             }
-        }
-
-        if (state.loading) item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Text(
-                    workspaceStrings.getString(R.string.workspace_loading_files),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-
-        item {
-            WorkspacePathBar(
+            WorkspacePathAndSearchBar(
                 path = if (state.workspace?.isRemote == true) {
-                    state.workspace?.remotePath.orEmpty().trimEnd('/') + state.path.takeIf(String::isNotBlank)?.let { "/$it" }.orEmpty()
+                    state.workspace.remotePath.orEmpty().trimEnd('/') + state.path.takeIf(String::isNotBlank)?.let { "/$it" }.orEmpty()
                 } else state.path,
                 canGoUp = state.path.isNotBlank(),
+                searchActive = searchActive,
+                searchQuery = state.searchQuery,
                 onGoUp = onGoUp,
+                onSearchActiveChange = onSearchActiveChange,
+                onSearchQueryChange = onSearchQueryChange,
             )
         }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-        state.error?.let { error ->
-            item {
-                ErrorCard(error, onRetry, onCheckHost.takeIf { state.workspace?.isRemote == true && state.remoteHost != null })
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = contentPadding + PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (showTransfers) {
+                item(key = "workspace_transfers") {
+                    WorkspaceTransferBanner(
+                        transfers = transfers,
+                        onCancel = onCancelTransfer,
+                        onDismiss = onDismissTransfer,
+                        onOpenLocation = onOpenTransferLocation,
+                    )
+                }
             }
-        }
 
-        if (!state.loading && state.entries.isEmpty() && state.error == null) {
-            item {
-                EmptyDirectoryState()
+            if (state.loading) item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(
+                        workspaceStrings.getString(R.string.workspace_loading_files),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
-        }
 
-        items(state.entries, key = { "${state.area.name}:${it.path}" }) { entry ->
-            WorkspaceFileCard(
-                entry = entry,
-                onOpen = { onOpen(entry) },
-                onDelete = { onDelete(entry) },
-                onExport = { onExport(entry) },
-                onShare = { onShare(entry) },
-            )
+            state.error?.let { error ->
+                item {
+                    ErrorCard(error, onRetry, onCheckHost.takeIf { state.workspace?.isRemote == true && state.remoteHost != null })
+                }
+            }
+
+            if (!state.loading && state.entries.isEmpty() && state.error == null) {
+                item {
+                    EmptyDirectoryState()
+                }
+            } else if (!state.loading && filteredEntries.isEmpty() && state.searchQuery.isNotBlank()) {
+                item(key = "workspace_files_search_empty") {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CustomColors.cardColorsOnSurfaceContainer,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.Search01,
+                                contentDescription = null,
+                                modifier = Modifier.size(32.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = stringResource(R.string.workspace_search_files_empty),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(onClick = { onSearchQueryChange("") }) {
+                                Text(stringResource(R.string.chat_page_conversation_system_prompt_clear))
+                            }
+                        }
+                    }
+                }
+            }
+
+            items(filteredEntries, key = { "${state.area.name}:${it.path}" }) { entry ->
+                WorkspaceFileCard(
+                    entry = entry,
+                    highlighted = state.highlightedFileName != null && entry.name == state.highlightedFileName,
+                    onOpen = { onOpen(entry) },
+                    onDelete = { onDelete(entry) },
+                    onExport = { onExport(entry) },
+                    onShare = { onShare(entry) },
+                )
+            }
         }
     }
 }
@@ -1000,36 +1167,106 @@ private fun WorkspaceStorageArea.privateAreaLabel(): String = when (this) {
 }
 
 @Composable
-private fun WorkspacePathBar(
+private fun WorkspacePathAndSearchBar(
     path: String,
     canGoUp: Boolean,
+    searchActive: Boolean,
+    searchQuery: String,
     onGoUp: () -> Unit,
+    onSearchActiveChange: (Boolean) -> Unit,
+    onSearchQueryChange: (String) -> Unit,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        IconButton(
-            enabled = canGoUp,
-            onClick = onGoUp,
+    if (!searchActive) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(HugeIcons.ArrowTurnBackward, contentDescription = null)
+            IconButton(
+                enabled = canGoUp,
+                onClick = onGoUp,
+            ) {
+                Icon(HugeIcons.ArrowTurnBackward, contentDescription = null)
+            }
+            Text(
+                text = path.ifBlank { "/" },
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            IconButton(onClick = { onSearchActiveChange(true) }) {
+                Icon(
+                    imageVector = HugeIcons.Search01,
+                    contentDescription = stringResource(R.string.workspace_search_files),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
-        Text(
-            text = path.ifBlank { "/" },
-            modifier = Modifier.weight(1f),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+    } else {
+        val focusRequester = remember { FocusRequester() }
+        LaunchedEffect(Unit) {
+            focusRequester.requestFocus()
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            IconButton(onClick = { onSearchActiveChange(false) }) {
+                Icon(
+                    imageVector = HugeIcons.ArrowLeft01,
+                    contentDescription = stringResource(R.string.back),
+                )
+            }
+            TextField(
+                value = searchQuery,
+                onValueChange = onSearchQueryChange,
+                placeholder = {
+                    Text(
+                        stringResource(R.string.workspace_search_files),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        HugeIcons.Search01,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                trailingIcon = if (searchQuery.isEmpty()) null else {
+                    {
+                        IconButton(onClick = { onSearchQueryChange("") }) {
+                            Icon(
+                                imageVector = HugeIcons.Cancel01,
+                                contentDescription = stringResource(R.string.chat_page_conversation_system_prompt_clear),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                },
+                shape = RoundedCornerShape(16.dp),
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent,
+                ),
+                singleLine = true,
+                modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(focusRequester),
+            )
+        }
     }
 }
 
 @Composable
 private fun WorkspaceFileCard(
     entry: WorkspaceFileEntry,
+    highlighted: Boolean = false,
     onOpen: () -> Unit,
     onDelete: () -> Unit,
     onExport: () -> Unit,
@@ -1041,6 +1278,7 @@ private fun WorkspaceFileCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onOpen),
+        border = if (highlighted) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
         colors = CustomColors.cardColorsOnSurfaceContainer,
     ) {
         Row(

@@ -213,6 +213,7 @@ class WorkspaceManager(
         outputStream: OutputStream,
         maxBytes: Long = Long.MAX_VALUE,
         scope: WorkspaceScope = WorkspaceScope.LEGACY_WHOLE_WORKSPACE,
+        onProgress: ((Long, Long?) -> Unit)? = null,
     ) {
         outputStream.use { out ->
             fileSystem.exportNoFollow(
@@ -220,6 +221,7 @@ class WorkspaceManager(
                 path = path,
                 outputStream = out,
                 maxBytes = maxBytes,
+                onProgress = onProgress,
             )
         }
     }
@@ -308,6 +310,7 @@ class WorkspaceManager(
         outputStream: OutputStream,
         maxBytes: Long = MAX_ROOTFS_TOOL_READ_BYTES,
         scope: WorkspaceScope = WorkspaceScope.LEGACY_WHOLE_WORKSPACE,
+        onProgress: ((Long, Long?) -> Unit)? = null,
     ) {
         val location = resolveRootfsPath(root, path, scope)
         outputStream.use { out ->
@@ -317,6 +320,7 @@ class WorkspaceManager(
                 outputStream = out,
                 maxBytes = maxBytes,
                 displayPath = location.guestPath.value,
+                onProgress = onProgress,
             )
         }
     }

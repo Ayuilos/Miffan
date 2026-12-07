@@ -95,6 +95,7 @@ class NativeSshWorkspaceTransportTest {
     private val forwardedOutputBytes = AtomicInteger()
     private val commandFailure = AtomicReference<Throwable?>()
     private val failUploadRename = AtomicBoolean(false)
+    private val sftpChannelsInitialized = AtomicInteger()
 
     @Before fun startServer() {
         directory = Files.createTempDirectory("miffan-ssh-test")
@@ -112,6 +113,9 @@ class NativeSshWorkspaceTransportTest {
             forwardingFilter = org.apache.sshd.server.forward.AcceptAllForwardingFilter.INSTANCE
             subsystemFactories = listOf(SftpSubsystemFactory.Builder().build().apply {
                 addSftpEventListener(object : SftpEventListener {
+                    override fun initialized(session: ServerSession, version: Int) {
+                        sftpChannelsInitialized.incrementAndGet()
+                    }
                     override fun moving(session: ServerSession, source: Path, target: Path,
                         options: Collection<java.nio.file.CopyOption>) {
                         if (source.fileName.toString().contains(".miffan-upload-") &&
@@ -578,6 +582,35 @@ class NativeSshWorkspaceTransportTest {
         }
     }
 
+    @Test fun sequentialFileOperationsShareOneSftpChannelAndAFailedOneIsReplaced() {
+        val actual = NativeSshWorkspaceTransport.discoverHostKey("127.0.0.1", server.port)
+        NativeSshWorkspaceTransport.open(config(actual.sha256Fingerprint)).use { workspace ->
+            val base = sftpChannelsInitialized.get() // the one opened while the root was checked
+            assertTrue(base >= 1)
+            workspace.writeText("a.txt", "one")
+            assertEquals("one", workspace.readText("a.txt"))
+            assertTrue(workspace.list().any { it.path == "a.txt" })
+            assertEquals(3, workspace.fileSize("a.txt"))
+            workspace.move("a.txt", "b.txt")
+            assertTrue(workspace.delete("b.txt"))
+            assertEquals("no new SFTP channel for ordinary operations", base, sftpChannelsInitialized.get())
+
+            // An upload that fails halfway leaves its channel in doubt: it is closed, and the next
+            // operation works on a fresh one.
+            workspace.writeText("keep.txt", "original")
+            assertThrows(Exception::class.java) {
+                workspace.importFile("keep.txt", ByteArrayInputStream("too long".toByteArray()), maxBytes = 3)
+            }
+            assertEquals("original", workspace.readText("keep.txt"))
+            assertTrue(sftpChannelsInitialized.get() > base)
+            val afterFailure = sftpChannelsInitialized.get()
+            workspace.writeText("keep.txt", "again")
+            assertEquals("again", workspace.readText("keep.txt"))
+            assertEquals(afterFailure, sftpChannelsInitialized.get())
+            assertTrue(workspace.isConnected)
+        }
+    }
+
     @Test fun rejectsSymlinkInRemoteFilePath() {
         val actual = NativeSshWorkspaceTransport.discoverHostKey("127.0.0.1", server.port)
         Files.createSymbolicLink(root.resolve("link"), directory)
@@ -782,5 +815,123 @@ class NativeSshWorkspaceTransportTest {
         NativeSshWorkspaceTransport.open(config(fingerprint)).use { workspace ->
             assertTrue(workspace.list().isEmpty())
         }
+    }
+
+    @Test fun largeIncompressibleFileExportsOverRawSshStreamWithProgress() {
+        val payload = ByteArray(600 * 1024) { ((it * 31) xor (it ushr 7)).toByte() }
+        Files.write(root.resolve("release.apk"), payload)
+        val key = NativeSshWorkspaceTransport.discoverHostKey("127.0.0.1", server.port)
+        val out = java.io.ByteArrayOutputStream()
+        val updates = mutableListOf<FileTransferProgress>()
+
+        NativeSshWorkspaceTransport.open(config(key.sha256Fingerprint)).use { workspace ->
+            workspace.exportFile("release.apk", out) { updates += it }
+        }
+
+        assertTrue(payload.contentEquals(out.toByteArray()))
+        assertTrue(updates.isNotEmpty())
+        assertTrue(updates.all { it.channel == RemoteTransferChannel.SSH_STREAM })
+        assertEquals(payload.size.toLong(), updates.last().transferredBytes)
+        assertEquals(payload.size.toLong(), updates.last().totalBytes)
+        for (i in 1 until updates.size) {
+            assertTrue(updates[i].transferredBytes >= updates[i - 1].transferredBytes)
+        }
+    }
+
+    @Test fun largeCompressibleFileExportsOverGzipSshStreamWithWireSavings() {
+        val line = "2026-12-07T00:00:00Z INFO workspace-export repeated diagnostic log entry 0123456789\n".toByteArray()
+        val payload = java.io.ByteArrayOutputStream(620 * 1024).apply {
+            while (size() < 600 * 1024) write(line)
+        }.toByteArray()
+        Files.write(root.resolve("server.log"), payload)
+        val key = NativeSshWorkspaceTransport.discoverHostKey("127.0.0.1", server.port)
+        val out = java.io.ByteArrayOutputStream()
+        val updates = mutableListOf<FileTransferProgress>()
+        forwardedOutputBytes.set(0)
+
+        NativeSshWorkspaceTransport.open(config(key.sha256Fingerprint)).use { workspace ->
+            workspace.exportFile("server.log", out) { updates += it }
+        }
+
+        assertTrue(payload.contentEquals(out.toByteArray()))
+        assertTrue(updates.isNotEmpty())
+        assertTrue(updates.all { it.channel == RemoteTransferChannel.SSH_GZIP_STREAM })
+        assertEquals(payload.size.toLong(), updates.last().transferredBytes)
+        assertTrue(
+            "expected gzip wire bytes (${forwardedOutputBytes.get()}) to be far smaller than ${payload.size}",
+            forwardedOutputBytes.get() < payload.size / 10,
+        )
+    }
+
+    @Test fun restrictedExecServerFallsBackToSftpAndCachesCapability() {
+        val payload = ByteArray(600 * 1024) { (it % 199).toByte() }
+        Files.write(root.resolve("a.apk"), payload)
+        Files.write(root.resolve("b.apk"), payload)
+        val execAttempts = AtomicInteger()
+        server.stop(true)
+        server = newServer {
+            commandFactory = CommandFactory { _, _ ->
+                object : Command {
+                    private lateinit var callback: ExitCallback
+                    override fun setInputStream(input: InputStream) = Unit
+                    override fun setOutputStream(output: OutputStream) = Unit
+                    override fun setErrorStream(error: OutputStream) = Unit
+                    override fun setExitCallback(callback: ExitCallback) { this.callback = callback }
+                    override fun start(channel: ChannelSession, env: Environment) {
+                        execAttempts.incrementAndGet()
+                        callback.onExit(127)
+                    }
+                    override fun destroy(channel: ChannelSession) = Unit
+                }
+            }
+        }
+
+        val key = NativeSshWorkspaceTransport.discoverHostKey("127.0.0.1", server.port)
+        val firstOut = java.io.ByteArrayOutputStream()
+        val secondOut = java.io.ByteArrayOutputStream()
+        val firstChannels = mutableSetOf<RemoteTransferChannel>()
+        val secondChannels = mutableSetOf<RemoteTransferChannel>()
+
+        NativeSshWorkspaceTransport.open(config(key.sha256Fingerprint)).use { workspace ->
+            workspace.exportFile("a.apk", firstOut) { firstChannels += it.channel }
+            workspace.exportFile("b.apk", secondOut) { secondChannels += it.channel }
+        }
+
+        assertTrue(payload.contentEquals(firstOut.toByteArray()))
+        assertTrue(payload.contentEquals(secondOut.toByteArray()))
+        assertTrue(RemoteTransferChannel.SFTP in firstChannels)
+        assertEquals(setOf(RemoteTransferChannel.SFTP), secondChannels)
+        assertEquals(1, execAttempts.get())
+    }
+
+    @Test fun largeSymlinkTargetIsRefused() {
+        val outside = directory.resolve("outside.apk")
+        Files.write(outside, ByteArray(600 * 1024) { 42 })
+        Files.createSymbolicLink(root.resolve("link.apk"), outside)
+        val key = NativeSshWorkspaceTransport.discoverHostKey("127.0.0.1", server.port)
+
+        NativeSshWorkspaceTransport.open(config(key.sha256Fingerprint)).use { workspace ->
+            assertThrows(IllegalArgumentException::class.java) {
+                workspace.exportFile("link.apk", java.io.ByteArrayOutputStream())
+            }
+        }
+    }
+
+    @Test fun smallFileUsesSftpAndEnforcesMaxBytesLimit() {
+        val payload = ByteArray(128 * 1024) { (it % 127).toByte() }
+        Files.write(root.resolve("small.bin"), payload)
+        val key = NativeSshWorkspaceTransport.discoverHostKey("127.0.0.1", server.port)
+        val out = java.io.ByteArrayOutputStream()
+        val channels = mutableSetOf<RemoteTransferChannel>()
+
+        NativeSshWorkspaceTransport.open(config(key.sha256Fingerprint)).use { workspace ->
+            workspace.exportFile("small.bin", out) { channels += it.channel }
+            assertThrows(IllegalArgumentException::class.java) {
+                workspace.exportFile("small.bin", java.io.ByteArrayOutputStream(), maxBytes = 1024)
+            }
+        }
+
+        assertTrue(payload.contentEquals(out.toByteArray()))
+        assertEquals(setOf(RemoteTransferChannel.SFTP), channels)
     }
 }

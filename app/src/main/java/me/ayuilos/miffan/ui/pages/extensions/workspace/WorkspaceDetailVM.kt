@@ -8,23 +8,38 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import android.net.Uri
 import android.content.ContentResolver
+import android.provider.DocumentsContract
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.InputStream
 import me.ayuilos.miffan.data.db.entity.WorkspaceEntity
 import me.ayuilos.miffan.data.db.entity.RemoteHostEntity
 import me.ayuilos.miffan.data.files.SkillManager
 import me.ayuilos.miffan.data.files.SkillMetadata
+import me.ayuilos.miffan.data.repository.WorkspaceFileTransfer
+import me.ayuilos.miffan.data.repository.WorkspaceFileTransferEvent
+import me.ayuilos.miffan.data.repository.WorkspaceFileTransferManager
+import me.ayuilos.miffan.data.repository.WorkspaceLocateRequest
 import me.ayuilos.miffan.data.repository.WorkspaceRepository
+import me.ayuilos.miffan.data.repository.WorkspaceTransferKind
 import me.rerere.workspace.RootfsInstallProgress
 import me.rerere.workspace.RootfsInstallStage
 import me.rerere.workspace.WorkspaceFileEntry
@@ -37,6 +52,7 @@ class WorkspaceDetailVM(
     private val repository: WorkspaceRepository,
     private val skillManager: SkillManager,
     private val workspaceStrings: Resources,
+    private val transferManager: WorkspaceFileTransferManager? = null,
 ) : ViewModel() {
     val remoteHostStates = repository.remoteHostStates
     val remoteWorkspaceStates = repository.remoteWorkspaceStates
@@ -46,11 +62,25 @@ class WorkspaceDetailVM(
     private var filesLoadJob: Job? = null
     private var filesLoadGeneration = 0L
 
+    val transfers: StateFlow<List<WorkspaceFileTransfer>> = transferManager?.transfers
+        ?.map { list -> list.filter { it.workspaceId == id } }
+        ?.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+        ?: MutableStateFlow(emptyList())
+
+    val transferEvents: Flow<WorkspaceFileTransferEvent> = transferManager?.events
+        ?.filter { it.transfer.workspaceId == id }
+        ?: emptyFlow()
+
+    val locateRequests: Flow<WorkspaceLocateRequest> = transferManager?.locateRequests
+        ?.filter { it.workspaceId == id && it.scopeId == scopeId }
+        ?: emptyFlow()
+
     private val _state = MutableStateFlow(WorkspaceDetailState(
         area = args.initialArea,
         path = args.initialPath.trim('/'),
         scopeId = args.scopeId,
         scopeName = args.scopeName,
+        highlightedFileName = args.initialHighlightFile?.takeIf { it.isNotBlank() },
     ))
     val state = _state.asStateFlow()
 
@@ -74,6 +104,8 @@ class WorkspaceDetailVM(
                 area = area,
                 path = "",
                 entries = emptyList(),
+                searchQuery = "",
+                highlightedFileName = null,
                 error = null,
             )
         }
@@ -89,15 +121,55 @@ class WorkspaceDetailVM(
                 area = targetArea,
                 path = targetPath,
                 entries = emptyList(),
+                searchQuery = "",
+                highlightedFileName = null,
                 error = null,
             )
         }
         refresh()
     }
 
+    fun locateFile(area: WorkspaceStorageArea, directoryPath: String, fileName: String? = null) {
+        val isRemote = state.value.workspace?.isRemote == true
+        val targetArea = resolveDetailArea(area, isRemote)
+        val targetPath = resolveDetailPath(area, directoryPath.trim('/'), isRemote, state.value.workspace?.remotePath).trim('/')
+        val highlight = fileName?.takeIf { it.isNotBlank() }
+        if (state.value.area == targetArea && state.value.path == targetPath) {
+            _state.update { it.copy(searchQuery = "", highlightedFileName = highlight) }
+            return
+        }
+        _state.update {
+            it.copy(
+                area = targetArea,
+                path = targetPath,
+                entries = emptyList(),
+                searchQuery = "",
+                highlightedFileName = highlight,
+                error = null,
+            )
+        }
+        refresh()
+    }
+
+    fun updateSearchQuery(query: String) {
+        _state.update { it.copy(searchQuery = query) }
+    }
+
+    fun clearHighlight() {
+        _state.update { if (it.highlightedFileName == null) it else it.copy(highlightedFileName = null) }
+    }
+
     fun open(entry: WorkspaceFileEntry) {
         if (!entry.isDirectory) return
-        _state.update { it.copy(path = entry.path, entries = emptyList(), error = null) }
+        _state.update {
+            it.copy(
+                path = entry.path,
+                entries = emptyList(),
+                searchQuery = "",
+                highlightedFileName = null,
+                error = null,
+            )
+        }
         refresh()
     }
 
@@ -108,6 +180,8 @@ class WorkspaceDetailVM(
             it.copy(
                 path = path.substringBeforeLast('/', missingDelimiterValue = ""),
                 entries = emptyList(),
+                searchQuery = "",
+                highlightedFileName = null,
                 error = null,
             )
         }
@@ -210,19 +284,59 @@ class WorkspaceDetailVM(
         }
     }
 
+    fun cancelTransfer(transferId: String) {
+        transferManager?.cancel(transferId)
+    }
+
+    fun dismissTransfer(transferId: String) {
+        transferManager?.dismiss(transferId)
+    }
+
     fun exportFile(entry: WorkspaceFileEntry, uri: Uri, resolver: ContentResolver) {
+        val manager = transferManager
+        if (manager != null) {
+            manager.exportToUri(
+                workspaceId = id,
+                area = state.value.area,
+                path = entry.path,
+                fileName = entry.name,
+                expectedSizeBytes = entry.sizeBytes.takeIf { it > 0L },
+                uri = uri,
+                scopeId = scopeId,
+                isRemote = state.value.workspace?.isRemote == true,
+            )
+            return
+        }
         viewModelScope.launch {
             runCatching {
-                // Some ROMs' document pickers return a Uri that was never created; opening it throws.
-                val outputStream = withContext(Dispatchers.IO) { resolver.openOutputStream(uri) }
-                    ?: error("Cannot open $uri")
-                repository.exportFile(
-                    id = id,
-                    area = state.value.area,
-                    path = entry.path,
-                    outputStream = outputStream,
-                    scopeId = scopeId,
-                )
+                var succeeded = false
+                try {
+                    // Some ROMs' document pickers return a Uri that was never created; opening it throws.
+                    val outputStream = withContext(Dispatchers.IO) { resolver.openOutputStream(uri) }
+                        ?: error("Cannot open $uri")
+                    withContext(Dispatchers.IO) {
+                        outputStream.use { raw ->
+                            BufferedOutputStream(raw, 256 * 1024).use { buffered ->
+                                repository.exportFile(
+                                    id = id,
+                                    area = state.value.area,
+                                    path = entry.path,
+                                    outputStream = buffered,
+                                    scopeId = scopeId,
+                                    expectedSizeBytes = entry.sizeBytes.takeIf { it > 0L },
+                                )
+                                buffered.flush()
+                            }
+                        }
+                    }
+                    succeeded = true
+                } finally {
+                    if (!succeeded) {
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            runCatching { DocumentsContract.deleteDocument(resolver, uri) }
+                        }
+                    }
+                }
             }.onFailure { error ->
                 _state.update { it.copy(error = error.workspaceErrorMessage(workspaceStrings) ?: workspaceStrings.getString(R.string.workspace_export_files_failed)) }
             }
@@ -234,18 +348,42 @@ class WorkspaceDetailVM(
      * 供分享 / 图片预览 / 交给系统应用打开等复用 (它们都需要一个 FileProvider 可访问的真实 File).
      */
     fun exportToCacheFile(entry: WorkspaceFileEntry, cacheDir: File, onReady: (File) -> Unit) {
+        val manager = transferManager
+        if (manager != null) {
+            val dir = File(cacheDir, "workspace_share").apply { mkdirs() }
+            val file = File(dir, entry.name)
+            manager.exportToCache(
+                workspaceId = id,
+                area = state.value.area,
+                path = entry.path,
+                fileName = entry.name,
+                expectedSizeBytes = entry.sizeBytes.takeIf { it > 0L },
+                targetFile = file,
+                kind = WorkspaceTransferKind.CACHE_SHARE,
+                scopeId = scopeId,
+                isRemote = state.value.workspace?.isRemote == true,
+                onReady = onReady,
+            )
+            return
+        }
         viewModelScope.launch {
             runCatching {
                 val dir = File(cacheDir, "workspace_share").apply { mkdirs() }
                 val file = File(dir, entry.name)
-                file.outputStream().use { output ->
-                    repository.exportFile(
-                        id = id,
-                        area = state.value.area,
-                        path = entry.path,
-                        outputStream = output,
-                        scopeId = scopeId,
-                    )
+                withContext(Dispatchers.IO) {
+                    file.outputStream().use { raw ->
+                        BufferedOutputStream(raw, 256 * 1024).use { buffered ->
+                            repository.exportFile(
+                                id = id,
+                                area = state.value.area,
+                                path = entry.path,
+                                outputStream = buffered,
+                                scopeId = scopeId,
+                                expectedSizeBytes = entry.sizeBytes.takeIf { it > 0L },
+                            )
+                            buffered.flush()
+                        }
+                    }
                 }
                 file
             }.onSuccess(onReady).onFailure { error ->
@@ -445,12 +583,28 @@ internal fun resolveDetailPath(requested: WorkspaceStorageArea, path: String, is
     }
 }
 
+internal fun filterWorkspaceEntries(
+    entries: List<WorkspaceFileEntry>,
+    query: String,
+): List<WorkspaceFileEntry> {
+    val trimmed = query.trim()
+    if (trimmed.isEmpty()) return entries
+    val tokens = trimmed.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (tokens.isEmpty()) return entries
+    return entries.filter { entry ->
+        val name = entry.name.lowercase()
+        tokens.all { token -> name.contains(token) }
+    }
+}
+
 data class WorkspaceDetailState(
     val workspace: WorkspaceEntity? = null,
     val remoteHost: RemoteHostEntity? = null,
     val area: WorkspaceStorageArea = WorkspaceStorageArea.FILES,
     val path: String = "",
     val entries: List<WorkspaceFileEntry> = emptyList(),
+    val searchQuery: String = "",
+    val highlightedFileName: String? = null,
     val skills: List<SkillMetadata> = emptyList(),
     val loading: Boolean = false,
     val error: String? = null,
@@ -464,6 +618,7 @@ data class WorkspaceDetailArgs(
     val scopeName: String? = null,
     val initialArea: WorkspaceStorageArea = WorkspaceStorageArea.FILES,
     val initialPath: String = "",
+    val initialHighlightFile: String? = null,
     val loadFilesInitially: Boolean = true,
 )
 

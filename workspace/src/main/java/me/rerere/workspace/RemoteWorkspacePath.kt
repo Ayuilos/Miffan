@@ -54,6 +54,11 @@ internal class RemoteWorkspacePath(remoteRoot: String, private val aliasRoot: St
         return if (relative.isEmpty()) root else if (root == "/") "/$relative" else "$root/$relative"
     }
 
+    internal fun matches(requestedRoot: String): Boolean {
+        val normalized = requestedRoot.trimEnd('/').ifEmpty { "/" }
+        return root == normalized || aliasRoot?.trimEnd('/')?.ifEmpty { "/" } == normalized
+    }
+
     fun ancestorPaths(path: String): List<String> {
         val segments = absolute(path, allowRoot = true).split('/').filter { it.isNotEmpty() }
         return listOf("/") + segments.indices.map { index ->

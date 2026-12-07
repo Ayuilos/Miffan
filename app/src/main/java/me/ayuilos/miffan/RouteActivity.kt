@@ -197,6 +197,7 @@ class RouteActivity : ComponentActivity() {
     private val okHttpClient by inject<OkHttpClient>()
     private val settingsStore by inject<SettingsStore>()
     private val workspaceRepository by inject<WorkspaceRepository>()
+    private val workspaceTransferManager by inject<me.ayuilos.miffan.data.repository.WorkspaceFileTransferManager>()
     private var navStack: MutableList<NavKey>? = null
 
     // Volume key listener registry — last registered handler wins
@@ -296,6 +297,28 @@ class RouteActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         normalLauncherEntry = isNormalLauncherEntry(intent)
+        workspaceNotificationDestination(intent)?.let { workspaceDest ->
+            val top = navStack?.lastOrNull() as? Screen.WorkspaceDetail
+            if (top != null && top.id == workspaceDest.id && top.scopeId == workspaceDest.scopeId) {
+                val (area, path) = me.ayuilos.miffan.ui.pages.extensions.workspace.workspaceDetailInitialLocation(
+                    workspaceDest.area,
+                    workspaceDest.path,
+                )
+                workspaceTransferManager.requestLocate(
+                    me.ayuilos.miffan.data.repository.WorkspaceLocateRequest(
+                        workspaceId = workspaceDest.id,
+                        area = area,
+                        directoryPath = path,
+                        fileName = workspaceDest.highlightFile,
+                        scopeId = workspaceDest.scopeId,
+                    ),
+                )
+            } else {
+                navStack?.remove(workspaceDest)
+                navStack?.add(workspaceDest)
+            }
+            return
+        }
         // Navigate to the chat screen if a conversation ID is provided
         notificationDestination(intent.getStringExtra("chatId"), intent.getStringExtra("conversationId"),
             intent.getStringExtra(me.ayuilos.miffan.data.ai.computer.COMPUTER_STATUS_EXTRA),
@@ -309,6 +332,7 @@ class RouteActivity : ComponentActivity() {
         !intent.hasExtra("chatId") && !intent.hasExtra("conversationId") &&
         !intent.hasExtra(me.ayuilos.miffan.data.ai.computer.COMPUTER_STATUS_EXTRA) && !intent.hasExtra(Intent.EXTRA_TEXT) &&
         !intent.hasExtra(me.ayuilos.miffan.utils.OPEN_UPDATE_EXTRA) &&
+        !intent.hasExtra(me.ayuilos.miffan.utils.OPEN_WORKSPACE_ID_EXTRA) &&
         !intent.hasExtra(Intent.EXTRA_STREAM)
 
     @OptIn(ExperimentalComposeUiApi::class)
@@ -374,12 +398,16 @@ class RouteActivity : ComponentActivity() {
             AppStartupLoading(startupAppearance)
             return
         }
-        // A cold start from an update notification opens the update page over the usual first screen,
-        // so going back lands somewhere sensible.
-        val backStack = if (intent.getBooleanExtra(me.ayuilos.miffan.utils.OPEN_UPDATE_EXTRA, false)) {
-            rememberNavBackStack(resolvedStartScreen, Screen.Update)
-        } else {
-            rememberNavBackStack(resolvedStartScreen)
+        // A cold start from an update or transfer notification opens the target page over the usual
+        // first screen, so going back lands somewhere sensible.
+        val workspaceLaunchDest = remember { workspaceNotificationDestination(intent) }
+        val backStack = when {
+            intent.getBooleanExtra(me.ayuilos.miffan.utils.OPEN_UPDATE_EXTRA, false) ->
+                rememberNavBackStack(resolvedStartScreen, Screen.Update)
+            workspaceLaunchDest != null ->
+                rememberNavBackStack(resolvedStartScreen, workspaceLaunchDest)
+            else ->
+                rememberNavBackStack(resolvedStartScreen)
         }
         // Reserve this launch for the workspace introduction, even after it is dismissed.
         // A user skipping several versions should not receive two promotional dialogs in a row.
@@ -725,6 +753,7 @@ class RouteActivity : ComponentActivity() {
                                     openFiles = key.openFiles,
                                     scopeId = key.scopeId,
                                     scopeName = key.scopeName,
+                                    initialHighlightFile = key.highlightFile,
                                 )
                             }
 
@@ -1092,6 +1121,7 @@ sealed interface Screen : NavKey {
         val openFiles: Boolean = false,
         val scopeId: String? = null,
         val scopeName: String? = null,
+        val highlightFile: String? = null,
     ) : Screen
 
     @Serializable
@@ -1127,6 +1157,33 @@ sealed interface Screen : NavKey {
 }
 
 /** Shared by cold launches and notification taps while the activity is already running. */
+internal fun workspaceNotificationDestination(intent: Intent?): Screen.WorkspaceDetail? =
+    workspaceNotificationDestination(
+        workspaceId = intent?.getStringExtra(me.ayuilos.miffan.utils.OPEN_WORKSPACE_ID_EXTRA),
+        area = intent?.getStringExtra(me.ayuilos.miffan.utils.OPEN_WORKSPACE_AREA_EXTRA),
+        path = intent?.getStringExtra(me.ayuilos.miffan.utils.OPEN_WORKSPACE_PATH_EXTRA),
+        scopeId = intent?.getStringExtra(me.ayuilos.miffan.utils.OPEN_WORKSPACE_SCOPE_ID_EXTRA),
+        highlightFile = intent?.getStringExtra(me.ayuilos.miffan.utils.OPEN_WORKSPACE_HIGHLIGHT_FILE_EXTRA),
+    )
+
+internal fun workspaceNotificationDestination(
+    workspaceId: String?,
+    area: String?,
+    path: String?,
+    scopeId: String? = null,
+    highlightFile: String? = null,
+): Screen.WorkspaceDetail? {
+    val id = workspaceId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return Screen.WorkspaceDetail(
+        id = id,
+        area = area?.takeIf { it.isNotBlank() },
+        path = path,
+        openFiles = true,
+        scopeId = scopeId?.takeIf { it.isNotBlank() },
+        highlightFile = highlightFile?.takeIf { it.isNotBlank() },
+    )
+}
+
 internal fun notificationDestination(
     chatId: String?,
     conversationId: String?,

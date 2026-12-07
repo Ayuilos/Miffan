@@ -172,6 +172,9 @@ val repositoryModule = module {
         WorkspaceRepository(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get<android.content.Context>().resources, RemoteSunshineUnpair(get()),
             CuaSpaceSessions(get<android.content.Context>().assets), get())
     }
+    single {
+        me.ayuilos.miffan.data.repository.WorkspaceFileTransferManager(get(), get(), get<AppScope>())
+    }
 
     single {
         me.ayuilos.miffan.data.repository.relay.RemoteRelaySetup(get(), get(), get(),

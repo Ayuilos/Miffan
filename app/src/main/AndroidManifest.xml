@@ -404,6 +404,11 @@
       android:exported="false"
       android:foregroundServiceType="dataSync" />
 
+    <service
+      android:name=".service.WorkspaceTransferForegroundService"
+      android:exported="false"
+      android:foregroundServiceType="dataSync" />
+
     <receiver
       android:name=".service.UpdateActionReceiver"
       android:exported="false" />

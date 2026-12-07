@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -63,7 +65,10 @@ import kotlinx.serialization.json.JsonElement
 import me.ayuilos.miffan.Screen
 import me.ayuilos.miffan.data.ai.tools.WorkspaceArtifact
 import me.ayuilos.miffan.data.ai.tools.workspaceMimeType
+import me.ayuilos.miffan.data.repository.WorkspaceFileTransferEvent
+import me.ayuilos.miffan.data.repository.WorkspaceFileTransferManager
 import me.ayuilos.miffan.data.repository.WorkspaceRepository
+import me.ayuilos.miffan.data.repository.WorkspaceTransferKind
 import me.ayuilos.miffan.ui.components.nav.BackButton
 import me.ayuilos.miffan.ui.components.richtext.MarkdownBlock
 import me.ayuilos.miffan.ui.components.richtext.ZoomableAsyncImage
@@ -94,11 +99,45 @@ fun WorkspaceFilePreviewPage(
     scopeId: String? = null,
 ) {
     val repository = koinInject<WorkspaceRepository>()
+    val transferManager = koinInject<WorkspaceFileTransferManager>()
     val navController = LocalNavController.current
     val context = LocalContext.current
     val workspaceStrings = LocalResources.current
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
+    val allTransfers by transferManager.transfers.collectAsStateWithLifecycle()
+    val transfers = remember(allTransfers, id) { allTransfers.filter { it.workspaceId == id } }
+    LaunchedEffect(transferManager, id) {
+        transferManager.events.collect { event ->
+            if (event.transfer.workspaceId != id) return@collect
+            when (event) {
+                is WorkspaceFileTransferEvent.Completed -> {
+                    if (event.transfer.kind == WorkspaceTransferKind.EXPORT) {
+                        val size = Formatter.formatShortFileSize(
+                            context,
+                            event.transfer.totalBytes ?: event.transfer.transferredBytes,
+                        )
+                        toaster.show(
+                            workspaceStrings.getString(
+                                R.string.workspace_transfer_completed_toast,
+                                event.transfer.fileName,
+                                size,
+                            ),
+                            type = ToastType.Success,
+                        )
+                    }
+                }
+                is WorkspaceFileTransferEvent.Failed -> {
+                    toaster.show(
+                        event.transfer.errorMessage
+                            ?: workspaceStrings.getString(R.string.workspace_export_files_failed),
+                        type = ToastType.Error,
+                    )
+                }
+                is WorkspaceFileTransferEvent.Cancelled -> Unit
+            }
+        }
+    }
     val artifact = remember(id, path) {
         val name = path.substringAfterLast('/').ifBlank { "file" }
         WorkspaceArtifact(
@@ -124,18 +163,16 @@ fun WorkspaceFilePreviewPage(
         contract = ActivityResultContracts.CreateDocument(artifact.mimeType),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { output ->
-                    repository.exportRootfsArtifact(
-                        artifact.workspaceId,
-                        artifact.path,
-                        output,
-                        artifact.scopeId,
-                    )
-                } ?: error(workspaceStrings.getString(R.string.workspace_export_destination_failed))
-            }.onFailure(::reportFailure)
-        }
+        val location = artifact.location()
+        transferManager.exportRootfsArtifactToUri(
+            workspaceId = artifact.workspaceId,
+            path = artifact.path,
+            fileName = artifact.name,
+            uri = uri,
+            scopeId = artifact.scopeId,
+            area = location.area,
+            directoryPath = artifact.parentDirectory(),
+        )
     }
 
     LaunchedEffect(id, path, kind, scopeId) {
@@ -283,26 +320,52 @@ fun WorkspaceFilePreviewPage(
         },
         containerColor = CustomColors.topBarColors.containerColor,
     ) { innerPadding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            when {
-                loadError != null -> PreviewError(
-                    message = loadError.orEmpty(),
-                    modifier = Modifier.align(Alignment.Center),
-                )
-                preview == null -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
-                else -> WorkspacePreviewBody(
-                    kind = kind,
-                    fileName = artifact.name,
-                    content = requireNotNull(preview),
-                    onOpenExternally = { file ->
-                        context.openWorkspaceFileExternally(file, artifact.mimeType)
-                            .onFailure(::reportFailure)
+            if (transfers.isNotEmpty()) {
+                WorkspaceTransferBanner(
+                    transfers = transfers,
+                    onCancel = transferManager::cancel,
+                    onDismiss = transferManager::dismiss,
+                    onOpenLocation = { transfer ->
+                        navController.navigate(
+                            Screen.WorkspaceDetail(
+                                id = transfer.workspaceId,
+                                area = transfer.area.name,
+                                path = transfer.directoryPath,
+                                openFiles = true,
+                                scopeId = transfer.scopeId,
+                                highlightFile = transfer.fileName,
+                            ),
+                        )
                     },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                when {
+                    loadError != null -> PreviewError(
+                        message = loadError.orEmpty(),
+                        modifier = Modifier.align(Alignment.Center),
+                    )
+                    preview == null -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                    else -> WorkspacePreviewBody(
+                        kind = kind,
+                        fileName = artifact.name,
+                        content = requireNotNull(preview),
+                        onOpenExternally = { file ->
+                            context.openWorkspaceFileExternally(file, artifact.mimeType)
+                                .onFailure(::reportFailure)
+                        },
+                    )
+                }
             }
         }
     }

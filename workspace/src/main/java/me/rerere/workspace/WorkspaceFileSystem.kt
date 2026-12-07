@@ -203,6 +203,7 @@ class WorkspaceFileSystem(
         outputStream: OutputStream,
         maxBytes: Long,
         displayPath: String = path,
+        onProgress: ((Long, Long?) -> Unit)? = null,
     ) {
         require(maxBytes >= 0) { "Invalid descriptor-relative read limit: $maxBytes" }
         path.strictRelativeFileSegments()
@@ -221,8 +222,9 @@ class WorkspaceFileSystem(
                 require(initialSize < 0 || initialSize <= maxBytes) {
                     "File is too large to read: $displayPath"
                 }
+                val total = initialSize.takeIf { it >= 0L }
                 ParcelFileDescriptor.AutoCloseInputStream(parcelDescriptor).use { input ->
-                    input.copyBoundedTo(outputStream, maxBytes, displayPath)
+                    input.copyBoundedTo(outputStream, maxBytes, displayPath, total, onProgress)
                 }
             } catch (error: Throwable) {
                 runCatching { parcelDescriptor.close() }
@@ -232,13 +234,17 @@ class WorkspaceFileSystem(
         }
 
         val file = resolveReadPathNoFollow(root, path, displayPath)
-        val buffer = ByteBuffer.allocate(DEFAULT_BUFFER_SIZE)
+        val buffer = ByteBuffer.allocate(EXPORT_COPY_BUFFER_BYTES)
         Files.newByteChannel(
             file.toPath(),
             setOf<OpenOption>(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS),
         ).use { channel ->
-            require(channel.size() <= maxBytes) { "File is too large to read: $displayPath" }
+            val total = channel.size()
+            require(total <= maxBytes) { "File is too large to read: $displayPath" }
+            onProgress?.invoke(0L, total)
             var copied = 0L
+            var lastReportedBytes = 0L
+            var lastReportedNanos = System.nanoTime()
             while (true) {
                 val read = channel.read(buffer)
                 if (read < 0) break
@@ -249,7 +255,16 @@ class WorkspaceFileSystem(
                 }
                 outputStream.write(buffer.array(), 0, read)
                 buffer.clear()
+                if (onProgress != null) {
+                    val now = System.nanoTime()
+                    if (copied - lastReportedBytes >= EXPORT_COPY_BUFFER_BYTES || now - lastReportedNanos >= 100_000_000L) {
+                        lastReportedBytes = copied
+                        lastReportedNanos = now
+                        onProgress(copied, total)
+                    }
+                }
             }
+            onProgress?.invoke(copied, total)
         }
     }
 
@@ -257,16 +272,32 @@ class WorkspaceFileSystem(
         outputStream: OutputStream,
         maxBytes: Long,
         displayPath: String,
+        totalBytes: Long? = null,
+        onProgress: ((Long, Long?) -> Unit)? = null,
     ) {
-        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        val buffer = ByteArray(EXPORT_COPY_BUFFER_BYTES)
+        onProgress?.invoke(0L, totalBytes)
         var copied = 0L
+        var lastReportedBytes = 0L
+        var lastReportedNanos = System.nanoTime()
         while (true) {
             val count = read(buffer)
-            if (count < 0) return
+            if (count < 0) {
+                onProgress?.invoke(copied, totalBytes)
+                return
+            }
             if (count == 0) continue
             copied = Math.addExact(copied, count.toLong())
             require(copied <= maxBytes) { "File is too large to read: $displayPath" }
             outputStream.write(buffer, 0, count)
+            if (onProgress != null) {
+                val now = System.nanoTime()
+                if (copied - lastReportedBytes >= EXPORT_COPY_BUFFER_BYTES || now - lastReportedNanos >= 100_000_000L) {
+                    lastReportedBytes = copied
+                    lastReportedNanos = now
+                    onProgress(copied, totalBytes)
+                }
+            }
         }
     }
 
@@ -932,6 +963,7 @@ class WorkspaceFileSystem(
 
     private companion object {
         const val MAX_DESCRIPTOR_FILE_BYTES = 8L * 1024 * 1024
+        const val EXPORT_COPY_BUFFER_BYTES = 64 * 1024
         const val MAX_DISCOVERY_SCAN_ENTRIES = 100_000
         const val MAX_IMPORT_CONFLICTS = 10_000
         const val NATIVE_ENTRY_HEADER_BYTES = 17

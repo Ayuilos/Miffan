@@ -45,12 +45,38 @@ class SpaceWorkspaceFiles(
         return output.toByteArray()
     }
 
-    override fun exportFile(path: String, out: OutputStream, maxBytes: Long) {
+    override fun exportFile(path: String, out: OutputStream, maxBytes: Long) =
+        exportFile(path, out, maxBytes, onProgress = null)
+
+    override fun exportFile(
+        path: String,
+        out: OutputStream,
+        maxBytes: Long,
+        onProgress: ((FileTransferProgress) -> Unit)?,
+    ) {
         require(maxBytes >= 0)
         call {
             val absolute = paths.absolute(path)
-            require(requireFile(absolute).sizeBytes <= maxBytes) { "Remote file exceeds read limit" }
-            client.readTo(absolute, maxBytes) { out.write(it) }
+            val info = requireFile(absolute)
+            require(info.sizeBytes <= maxBytes) { "Remote file exceeds read limit" }
+            val total = info.sizeBytes
+            onProgress?.invoke(FileTransferProgress(0L, total, RemoteTransferChannel.SPACE))
+            var written = 0L
+            var lastReportedBytes = 0L
+            var lastReportedNanos = System.nanoTime()
+            client.readTo(absolute, maxBytes) { chunk ->
+                out.write(chunk)
+                written += chunk.size
+                if (onProgress != null) {
+                    val now = System.nanoTime()
+                    if (written - lastReportedBytes >= 64 * 1024 || now - lastReportedNanos >= 100_000_000L) {
+                        lastReportedBytes = written
+                        lastReportedNanos = now
+                        onProgress(FileTransferProgress(written, total, RemoteTransferChannel.SPACE))
+                    }
+                }
+            }
+            onProgress?.invoke(FileTransferProgress(written, total, RemoteTransferChannel.SPACE))
         }
     }
 
