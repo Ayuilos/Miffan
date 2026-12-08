@@ -103,12 +103,13 @@ object PartnerMessageTool {
     const val RESULT_STATUS = "status"
     const val RESULT_CHAT_ID = "chat_id"
     const val RESULT_PARTNER_ID = "partner_id"
+    const val RESULT_MESSAGE_ID = "message_id"
     const val RESULT_REPLY = "reply"
 
     /** The other partner answered within the wait; [RESULT_REPLY] holds the answer. */
     const val STATUS_REPLIED = "replied"
 
-    /** The other partner is still working; its answer will arrive later as an event. */
+    /** Dispatched in the background (IM threads) or timed out in a perspective; the reply arrives later as an event in IM threads. */
     const val STATUS_PENDING = "pending"
 
     /** Delivered to the owner's thread. */

@@ -26,9 +26,10 @@ internal class ChatServicePartnerRuntime(
     override suspend fun saveSegment(segment: Conversation) = chatService().saveConversation(segment.id, segment)
     override suspend fun generate(segment: Conversation): String = chatService().generatePartnerReply(segment.id)
     override suspend fun wake(origin: MessageOrigin.Event, assistantId: Uuid, text: String, segmentId: Uuid) {
-        threadService().deliverFrom(origin, assistantId, listOf(UIMessagePart.Text(text)), segmentId)
+        val messageId = Uuid.random()
+        threadService().deliverFrom(origin, assistantId, listOf(UIMessagePart.Text(text)), segmentId, messageId = messageId)
         // Hold the handoff lease until the queued event has acquired its own generation lifetime.
-        chatService().awaitDeliveredEvent(segmentId, origin)
+        chatService().awaitDeliveredEvent(segmentId, messageId)
     }
     override suspend fun ownerNote(assistantId: Uuid, origin: MessageOrigin.Event, text: String) =
         threadService().deliverNote(assistantId, origin, text)

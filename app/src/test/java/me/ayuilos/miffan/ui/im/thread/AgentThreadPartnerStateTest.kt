@@ -95,9 +95,13 @@ class AgentThreadPartnerStateTest {
         val favorites = mockk<FavoriteRepository>()
         every { favorites.listByType(FavoriteType.NODE) } returns flowOf(emptyList())
 
+        val pendingReplyId = Uuid.random()
+        val failedReplyId = Uuid.random()
         val partnerChatService = mockk<PartnerChatService>()
         every { partnerChatService.observeSummaries() } returns summaries
         every { partnerChatService.observeApprovalMembers() } returns approvals
+        every { partnerChatService.observePendingReplies() } returns MutableStateFlow(setOf(pendingReplyId))
+        every { partnerChatService.observeFailedReplies() } returns MutableStateFlow(setOf(failedReplyId))
 
         val vm = AgentThreadVM(
             assistantA.id,
@@ -130,6 +134,8 @@ class AgentThreadPartnerStateTest {
                 ),
                 state.pendingApprovals,
             )
+            assertEquals(setOf(pendingReplyId), state.pendingReplyIds)
+            assertEquals(setOf(failedReplyId), state.failedReplyIds)
         } finally {
             store.clear()
             Dispatchers.resetMain()

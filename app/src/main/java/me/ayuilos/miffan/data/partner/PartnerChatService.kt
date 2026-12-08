@@ -1,6 +1,7 @@
 package me.ayuilos.miffan.data.partner
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import me.ayuilos.miffan.data.model.PartnerChat
 import me.ayuilos.miffan.data.model.PartnerChatApproval
@@ -51,6 +52,12 @@ interface PartnerChatService {
 
     /** Per chat, the members holding a tool call the owner has not answered; chats with none are absent. */
     fun observeApprovalMembers(): Flow<Map<Uuid, Set<Uuid>>>
+
+    /** Outgoing partner-message ids whose recipient turn is still running in the background. */
+    fun observePendingReplies(): Flow<Set<Uuid>> = flowOf(emptySet())
+
+    /** Outgoing partner-message ids whose background recipient turn failed before replying. */
+    fun observeFailedReplies(): Flow<Set<Uuid>> = flowOf(emptySet())
 
     /** The owner answers a member's pending tool call inside [chatId]. */
     suspend fun answerApproval(chatId: Uuid, memberId: Uuid, toolCallId: String, approved: Boolean, answer: String? = null)

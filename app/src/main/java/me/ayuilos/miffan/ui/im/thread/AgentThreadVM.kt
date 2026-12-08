@@ -92,6 +92,8 @@ data class ThreadPartnerChatState(
     val directChatIds: Map<Uuid, Uuid> = emptyMap(),
     val approvalMembersByChat: Map<Uuid, Set<Uuid>> = emptyMap(),
     val pendingApprovals: List<ThreadPartnerApproval> = emptyList(),
+    val pendingReplyIds: Set<Uuid> = emptySet(),
+    val failedReplyIds: Set<Uuid> = emptySet(),
 )
 
 /**
@@ -428,7 +430,9 @@ class AgentThreadVM(
         combine(
             partnerChatService.observeSummaries(),
             partnerChatService.observeApprovalMembers(),
-        ) { summaries, approvals ->
+            partnerChatService.observePendingReplies(),
+            partnerChatService.observeFailedReplies(),
+        ) { summaries, approvals, pendingReplies, failedReplies ->
             val relevant = summaries.filter { assistantId in it.chat.memberIds }
             val directChatIds = buildMap {
                 relevant.forEach { summary ->
@@ -456,6 +460,8 @@ class AgentThreadVM(
                 directChatIds = directChatIds,
                 approvalMembersByChat = approvalMembersByChat,
                 pendingApprovals = pendingApprovals,
+                pendingReplyIds = pendingReplies,
+                failedReplyIds = failedReplies,
             )
         }
             .distinctUntilChanged()

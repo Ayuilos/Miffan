@@ -48,7 +48,57 @@ internal val LocalThreadPartnerChatState = staticCompositionLocalOf { ThreadPart
 internal fun UIMessagePart.Tool.isPartnerMessage(): Boolean = toolName == PartnerMessageTool.NAME
 
 /** The send_message call as the thread shows it: who it went to and how it ended. */
-private data class PartnerMessageCall(val to: Uuid?, val text: String, val status: String?, val chatId: Uuid?)
+private data class PartnerMessageCall(
+    val to: Uuid?,
+    val text: String,
+    val status: String?,
+    val chatId: Uuid?,
+    val messageId: Uuid?,
+)
+
+internal enum class PartnerMessageRowState {
+    Declined,
+    WaitingForOwner,
+    Asking,
+    Replied,
+    Pending,
+    Refused,
+}
+
+internal fun partnerMessageRowState(
+    tool: UIMessagePart.Tool,
+    status: String?,
+    to: Uuid?,
+    chatId: Uuid?,
+    messageId: Uuid?,
+    partnerChatState: ThreadPartnerChatState,
+): PartnerMessageRowState {
+    val cancelled = status == "cancelled"
+    val declined = !cancelled && (
+        tool.approvalRecord?.decision == ToolDecision.DECLINED ||
+            tool.approvalRecord?.decision == ToolDecision.REPLIED_IN_CHAT ||
+            tool.approvalState is ToolApprovalState.Denied
+    )
+    if (declined) return PartnerMessageRowState.Declined
+    val running = !tool.isExecuted
+    val pendingInFlight = status == PartnerMessageTool.STATUS_PENDING &&
+        messageId != null && messageId in partnerChatState.pendingReplyIds
+    val active = running || pendingInFlight
+    val waitingForOwner = chatId != null && to != null &&
+        (active || (status == PartnerMessageTool.STATUS_PENDING && messageId == null)) &&
+        to in partnerChatState.approvalMembersByChat[chatId].orEmpty()
+    return when {
+        waitingForOwner -> PartnerMessageRowState.WaitingForOwner
+        active -> PartnerMessageRowState.Asking
+        status == PartnerMessageTool.STATUS_REPLIED -> PartnerMessageRowState.Replied
+        status == PartnerMessageTool.STATUS_PENDING -> when {
+            messageId != null && messageId in partnerChatState.failedReplyIds -> PartnerMessageRowState.Refused
+            messageId != null -> PartnerMessageRowState.Replied
+            else -> PartnerMessageRowState.Pending
+        }
+        else -> PartnerMessageRowState.Refused
+    }
+}
 
 private fun UIMessagePart.Tool.partnerMessageCall(): PartnerMessageCall {
     val input = inputAsJson() as? JsonObject
@@ -62,6 +112,7 @@ private fun UIMessagePart.Tool.partnerMessageCall(): PartnerMessageCall {
         text = input?.string(PartnerMessageTool.ARG_TEXT).orEmpty(),
         status = result?.string(PartnerMessageTool.RESULT_STATUS),
         chatId = result?.string(PartnerMessageTool.RESULT_CHAT_ID)?.let { runCatching { Uuid.parse(it) }.getOrNull() },
+        messageId = result?.string(PartnerMessageTool.RESULT_MESSAGE_ID)?.let { runCatching { Uuid.parse(it) }.getOrNull() },
     )
 }
 
@@ -80,26 +131,24 @@ internal fun ThreadPartnerMessage(tool: UIMessagePart.Tool, sender: Assistant?, 
     }
     val nav = LocalNavController.current
     val partnerChatState = LocalThreadPartnerChatState.current
-    val declined = tool.approvalRecord?.decision == ToolDecision.DECLINED || tool.approvalState is ToolApprovalState.Denied
-    val running = !declined && !tool.isExecuted
-    val chatId = call.chatId ?: if (running) call.to?.let { partnerChatState.directChatIds[it] } else null
-    val waitingForOwner = chatId != null && call.to != null &&
-        (running || call.status == PartnerMessageTool.STATUS_PENDING) &&
-        call.to in partnerChatState.approvalMembersByChat[chatId].orEmpty()
-    val label = when {
-        declined -> stringResource(R.string.im_partner_msg_declined, targetName)
-        waitingForOwner -> stringResource(R.string.im_gc_needs_ok, targetName)
-        running -> stringResource(R.string.im_partner_msg_asking, targetName)
-        call.status == PartnerMessageTool.STATUS_REPLIED -> stringResource(R.string.im_partner_msg_replied, targetName)
-        call.status == PartnerMessageTool.STATUS_PENDING -> stringResource(R.string.im_partner_msg_pending, targetName)
-        else -> stringResource(R.string.im_partner_msg_refused, targetName)
+    val resolvedChatId = call.chatId ?: if (!tool.isExecuted) call.to?.let { partnerChatState.directChatIds[it] } else null
+    val rowState = partnerMessageRowState(tool, call.status, call.to, resolvedChatId, call.messageId, partnerChatState)
+    val chatId = if (rowState == PartnerMessageRowState.Declined) null else resolvedChatId
+    val waitingForOwner = rowState == PartnerMessageRowState.WaitingForOwner
+    val label = when (rowState) {
+        PartnerMessageRowState.Declined -> stringResource(R.string.im_partner_msg_declined, targetName)
+        PartnerMessageRowState.WaitingForOwner -> stringResource(R.string.im_gc_needs_ok, targetName)
+        PartnerMessageRowState.Asking -> stringResource(R.string.im_partner_msg_asking, targetName)
+        PartnerMessageRowState.Replied -> stringResource(R.string.im_partner_msg_replied, targetName)
+        PartnerMessageRowState.Pending -> stringResource(R.string.im_partner_msg_pending, targetName)
+        PartnerMessageRowState.Refused -> stringResource(R.string.im_partner_msg_refused, targetName)
     }
     Surface(onClick = { chatId?.let { nav.navigate(Screen.PartnerChat(it.toString())) } }, enabled = chatId != null,
         color = Color.Transparent, shape = MaterialTheme.shapes.small) {
         Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             target?.let { AssistantAvatar(it.name, it.avatar, Modifier.size(22.dp)) }
-            Text(label, Modifier.weight(1f, fill = false).shimmer(isLoading = running && !waitingForOwner),
+            Text(label, Modifier.weight(1f, fill = false).shimmer(isLoading = rowState == PartnerMessageRowState.Asking),
                 style = MaterialTheme.typography.bodyMedium,
                 color = if (waitingForOwner) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)

@@ -100,24 +100,32 @@ class PartnerChatTest {
         assertTrue(context.contains("小B")); assertTrue(context.contains("[饭主]")); assertTrue(context.contains("只能回复文字"))
     }
 
-    @Test fun unauthorizedToolNeedsApprovalAndExecutionPersistsNormalizedGrantAndReturnsReply() = runTest {
+    @Test fun unauthorizedToolNeedsApprovalAndExecutionPersistsNormalizedGrantAndDispatchesInBackground() = runTest {
         val f = Fixture(this)
         val args = buildJsonObject { put("to", b.id.toString()); put("text", "hello") }
-        val tool = buildPartnerMessageTools(caller(), f.settingsStore, f.service).last()
+        val initiating = caller()
+        val tool = buildPartnerMessageTools(initiating, f.settingsStore, f.service).last()
         assertTrue(tool.needsApproval(args)); assertTrue(f.settings.value.partnerContactGrants.isEmpty())
         val result = Json.parseToJsonElement((tool.execute(args).single() as UIMessagePart.Text).text).jsonObject
-        assertEquals("replied", result.status()); assertEquals("reply", result.getValue("reply").jsonPrimitive.content)
+        assertEquals("pending", result.status())
+        val messageId = Uuid.parse(result.getValue(PartnerMessageTool.RESULT_MESSAGE_ID).jsonPrimitive.content)
+        assertEquals(setOf(messageId), f.service.observePendingReplies().first())
         assertEquals(listOf(PartnerPair.of(a.id, b.id)), f.settings.value.partnerContactGrants)
         assertFalse(tool.needsApproval(args))
-        assertEquals(2, f.store.allMessages.size)
+        assertEquals(1, f.store.allMessages.size)
         val chat = f.store.chats.values.single()
         assertEquals(chat.id.toString(), result.getValue("chat_id").jsonPrimitive.content)
         assertEquals(b.id.toString(), result.getValue("partner_id").jsonPrimitive.content)
+        runCurrent()
+        assertEquals(2, f.store.allMessages.size)
+        assertTrue(f.service.observePendingReplies().first().isEmpty())
         val member = f.store.member(chat.id, b.id)
         assertEquals(f.store.allMessages.last().message.id, member.syncedMessageId)
         assertEquals(chat.id, f.generated.single().chatId)
         assertNull(f.generated.single().ownerTrigger())
         assertEquals("[小A] hello", f.generated.single().currentMessages.single().toText())
+        coVerify { f.runtime.wake(MessageOrigin.Event("partner_replied", "小B 回复了", b.id, chat.id), a.id,
+            match { it.contains("reply") }, initiating.id) }
         f.service.revokeContact(b.id, a.id)
         assertTrue(tool.needsApproval(args))
     }
@@ -131,7 +139,8 @@ class PartnerChatTest {
         for (target in listOf(b.id, c.id)) {
             val args = buildJsonObject { put("to", target.toString()); put("text", "hello") }
             assertTrue(tool.needsApproval(args))
-            assertEquals("replied", Json.parseToJsonElement((tool.execute(args).single() as UIMessagePart.Text).text).jsonObject.status())
+            assertEquals("pending", Json.parseToJsonElement((tool.execute(args).single() as UIMessagePart.Text).text).jsonObject.status())
+            runCurrent()
             assertEquals(listOf(oldGrant), f.settings.value.partnerContactGrants)
             assertTrue(tool.needsApproval(args))
         }
@@ -172,7 +181,8 @@ class PartnerChatTest {
         assertTrue(tool.needsApproval(args(c.id)))
         assertTrue(f.settings.value.partnerContactGrants.isEmpty())
         val result = Json.parseToJsonElement((tool.execute(args(b.id)).single() as UIMessagePart.Text).text).jsonObject
-        assertEquals("replied", result.status())
+        assertEquals("pending", result.status())
+        runCurrent()
         assertEquals(listOf(PartnerPair.of(a.id, b.id)), f.settings.value.partnerContactGrants)
         f.service.revokeContact(a.id, b.id)
         val later = buildPartnerMessageTools(owner.appendMessage(UIMessage.user("没有提到伙伴")), f.settingsStore, f.service).last()
@@ -219,21 +229,24 @@ class PartnerChatTest {
         assertEquals(exchange, f.store.allMessages.last().message.exchangeId)
     }
 
-    @Test fun timeoutReturnsPendingThenWritesReplyAndWakesOnlyImInitiator() = runTest {
+    @Test fun imSendReturnsPendingImmediatelyThenWritesReplyAndWakesImInitiator() = runTest {
         val f = Fixture(this, 100)
         val gate = CompletableDeferred<String>()
         coEvery { f.runtime.generate(any()) } coAnswers { gate.await() }
         val initiating = caller()
-        val send = async { f.service.send(initiating, AgentAccess.forTurn(a, initiating), b.id.toString(), "hello") }
-        runCurrent(); assertEquals(setOf(b.id), f.service.observeTyping(f.store.chats.values.single().id).first())
-        advanceTimeBy(100); runCurrent()
-        assertEquals("pending", send.await().status())
+        val result = f.service.send(initiating, AgentAccess.forTurn(a, initiating), b.id.toString(), "hello")
+        assertEquals("pending", result.status())
+        val messageId = Uuid.parse(result.getValue(PartnerMessageTool.RESULT_MESSAGE_ID).jsonPrimitive.content)
+        val chatId = f.store.chats.values.single().id
+        assertEquals(setOf(messageId), f.service.observePendingReplies().first())
+        runCurrent()
+        assertEquals(setOf(b.id), f.service.observeTyping(chatId).first())
         assertEquals(1, f.store.allMessages.size)
         coVerify(exactly = 0) { f.runtime.wake(any(), any(), any(), any()) }
         gate.complete("late reply"); runCurrent()
-        val chatId = f.store.chats.values.single().id
         assertEquals("late reply", f.store.allMessages.last().message.text)
         assertTrue(f.service.observeTyping(chatId).first().isEmpty())
+        assertTrue(f.service.observePendingReplies().first().isEmpty())
         coVerify { f.runtime.wake(MessageOrigin.Event("partner_replied", "小B 回复了", b.id, chatId), a.id,
             match { it.contains("late reply") }, initiating.id) }
     }
@@ -299,12 +312,13 @@ class PartnerChatTest {
         val f = Fixture(this)
         val gate = CompletableDeferred<String>()
         coEvery { f.runtime.generate(any()) } coAnswers { gate.await() }
-        val send = async { f.service.send(caller(), AgentAccess.forTurn(a, caller()), b.id.toString(), "hello") }
+        val result = f.service.send(caller(), AgentAccess.forTurn(a, caller()), b.id.toString(), "hello")
+        assertEquals("pending", result.status())
         runCurrent()
         val chat = f.store.chats.values.single(); val inputId = f.store.allMessages.single().message.id
         val later = ChatMessage(PartnerChatMessage(Uuid.random(), chat.id, OWNER_PARTICIPANT_ID, "later", Instant.now()))
         f.store.append(later)
-        gate.complete("reply"); send.await()
+        gate.complete("reply"); runCurrent()
         assertEquals(inputId, f.store.member(chat.id, b.id).syncedMessageId)
         val segment = f.segments.getValue(f.store.member(chat.id, b.id).segmentId!!)
         assertEquals("[主人] later", synchronizePerspective(segment, f.store.messages(chat.id), inputId, f.settings.value).currentMessages.last().toText())
@@ -327,6 +341,7 @@ class PartnerChatTest {
     @Test fun summariesContactsCleanupAndRetainChatsIncludePartnerChats() = runTest {
         val f = Fixture(this)
         f.service.send(caller(), AgentAccess.forTurn(a, caller()), b.id.toString(), "hello")
+        runCurrent()
         val chat = f.store.chats.values.single()
         f.settings.value = f.settings.value.copy(chatOrganization = ChatOrganization(legacyPinsMigrated = true).pin(chat.id).pin(a.id).pin(b.id))
         assertEquals(listOf(b.id), f.service.observeContacts(a.id).first())
@@ -365,7 +380,7 @@ class PartnerChatTest {
         f.service.sendFromOwner(chat.id, "owner", listOf(a.id)); runCurrent()
         val send = async { f.service.send(caller(), AgentAccess.forTurn(a, caller()), b.id.toString(), "parallel IM send") }
         runCurrent()
-        assertTrue(send.isCompleted); assertEquals("replied", send.await().status())
+        assertTrue(send.isCompleted); assertEquals("pending", send.await().status())
         busy = false; gate.complete("reply"); runCurrent()
         f.service.sendFromOwner(chat.id, "next", listOf(a.id)); runCurrent()
         val newest = f.generated.last()
@@ -782,12 +797,134 @@ class PartnerChatTest {
     @Test fun serviceCreatesDisplayNamedPerspectiveAndOwnerNoteForBlankPartner() = runTest {
         val f = Fixture(this)
         f.settings.value = f.settings.value.copy(assistants = listOf(a.copy(name = ""), b, c))
-        assertEquals("replied", f.service.send(caller(), AgentAccess.forTurn(a, caller()), b.id.toString(), "hello").status())
+        assertEquals("pending", f.service.send(caller(), AgentAccess.forTurn(a, caller()), b.id.toString(), "hello").status())
+        runCurrent()
         val perspective = f.generated.single()
         assertEquals("与 默认助手 的私聊", perspective.title)
         assertEquals("[默认助手] hello", perspective.currentMessages.single().toText())
         assertEquals("delivered", f.service.send(perspective, AgentAccess.forTurn(a, perspective), "owner", "note").status())
         coVerify { f.runtime.ownerNote(b.id, match { it.summary == "来自和 默认助手 的私聊" }, "note") }
+    }
+
+    @Test fun imSendReturnsPendingImmediatelyAndStillWakesAfterCallerTurnsMoveOn() = runTest {
+        val f = Fixture(this)
+        val gate = CompletableDeferred<String>()
+        coEvery { f.runtime.generate(any()) } coAnswers { gate.await() }
+        val initiating = caller()
+        val callerJob = launch {
+            val result = f.service.send(initiating, AgentAccess.forTurn(a, initiating), b.id.toString(), "do work")
+            assertEquals("pending", result.status())
+        }
+        callerJob.join()
+        // Caller turn has already finished (or been interrupted) while B is still working.
+        callerJob.cancel()
+        runCurrent()
+        val chatId = f.store.chats.values.single().id
+        coVerify(exactly = 0) { f.runtime.wake(any(), any(), any(), any()) }
+        gate.complete("done in background"); runCurrent()
+        coVerify(exactly = 1) {
+            f.runtime.wake(
+                MessageOrigin.Event("partner_replied", "小B 回复了", b.id, chatId),
+                a.id,
+                match { it.contains("done in background") },
+                initiating.id,
+            )
+        }
+    }
+
+    @Test fun imSendReportsFailureOnceMarksFailedAndReleasesKeepAlive() = runTest {
+        val f = Fixture(this)
+        var callerReleases = 0
+        val initiating = caller()
+        coEvery { f.runtime.keepAlive(initiating.id) } returns { callerReleases++ }
+        val failure = IllegalStateException("provider failed")
+        coEvery { f.runtime.generate(any()) } throws failure
+        val result = f.service.send(initiating, AgentAccess.forTurn(a, initiating), b.id.toString(), "hello")
+        assertEquals("pending", result.status())
+        val messageId = Uuid.parse(result.getValue(PartnerMessageTool.RESULT_MESSAGE_ID).jsonPrimitive.content)
+        val exchangeId = f.store.allMessages.single().message.exchangeId!!
+        assertEquals(2, f.store.exchangeUsage(exchangeId))
+        runCurrent()
+        coVerify(exactly = 1) { f.runtime.reportFailure(failure, initiating.id) }
+        coVerify(exactly = 0) { f.runtime.wake(any(), any(), any(), any()) }
+        assertTrue(f.service.observePendingReplies().first().isEmpty())
+        assertEquals(setOf(messageId), f.service.observeFailedReplies().first())
+        assertEquals(1, callerReleases)
+        assertEquals(1, f.store.exchangeUsage(exchangeId))
+    }
+
+    @Test fun deletingChatCancelsBackgroundImSendCleanlyWithoutFailureOrLeaseLeak() = runTest {
+        val f = Fixture(this)
+        var callerReleases = 0
+        val initiating = caller()
+        coEvery { f.runtime.keepAlive(initiating.id) } returns { callerReleases++ }
+        val result = f.service.send(initiating, AgentAccess.forTurn(a, initiating), b.id.toString(), "hello")
+        assertEquals("pending", result.status())
+        assertEquals(1, f.service.observePendingReplies().first().size)
+        // Remove assistant before runCurrent() so the background job is cancelled at yield().
+        f.service.removeAssistant(a.id)
+        runCurrent()
+        assertTrue(f.service.observePendingReplies().first().isEmpty())
+        assertTrue(f.service.observeFailedReplies().first().isEmpty())
+        coVerify(exactly = 0) { f.runtime.reportFailure(any(), any()) }
+        coVerify(exactly = 0) { f.runtime.wake(any(), any(), any(), any()) }
+        assertEquals(1, callerReleases)
+    }
+
+    @Test fun imSendDispatchesMultiplePartnersInParallelAndWakesEach() = runTest {
+        val f = Fixture(this)
+        val gateB = CompletableDeferred<String>()
+        val gateC = CompletableDeferred<String>()
+        coEvery { f.runtime.generate(any()) } coAnswers {
+            when (firstArg<Conversation>().assistantId) {
+                b.id -> gateB.await()
+                c.id -> gateC.await()
+                else -> error("unexpected partner")
+            }
+        }
+        val initiating = caller()
+        val access = AgentAccess.forTurn(a, initiating)
+        val resB = f.service.send(initiating, access, b.id.toString(), "ask B")
+        val resC = f.service.send(initiating, access, c.id.toString(), "ask C")
+        assertEquals("pending", resB.status())
+        assertEquals("pending", resC.status())
+        val msgB = Uuid.parse(resB.getValue(PartnerMessageTool.RESULT_MESSAGE_ID).jsonPrimitive.content)
+        val msgC = Uuid.parse(resC.getValue(PartnerMessageTool.RESULT_MESSAGE_ID).jsonPrimitive.content)
+        assertEquals(setOf(msgB, msgC), f.service.observePendingReplies().first())
+        runCurrent()
+        val chatB = Uuid.parse(resB.getValue(PartnerMessageTool.RESULT_CHAT_ID).jsonPrimitive.content)
+        val chatC = Uuid.parse(resC.getValue(PartnerMessageTool.RESULT_CHAT_ID).jsonPrimitive.content)
+        assertEquals(setOf(b.id), f.service.observeTyping(chatB).first())
+        assertEquals(setOf(c.id), f.service.observeTyping(chatC).first())
+
+        gateC.complete("answer from C"); runCurrent()
+        assertEquals(setOf(msgB), f.service.observePendingReplies().first())
+        coVerify(exactly = 1) {
+            f.runtime.wake(MessageOrigin.Event("partner_replied", "小C 回复了", c.id, chatC), a.id, match { it.contains("answer from C") }, initiating.id)
+        }
+        coVerify(exactly = 0) {
+            f.runtime.wake(MessageOrigin.Event("partner_replied", "小B 回复了", b.id, chatB), any(), any(), any())
+        }
+
+        gateB.complete("answer from B"); runCurrent()
+        assertTrue(f.service.observePendingReplies().first().isEmpty())
+        coVerify(exactly = 1) {
+            f.runtime.wake(MessageOrigin.Event("partner_replied", "小B 回复了", b.id, chatB), a.id, match { it.contains("answer from B") }, initiating.id)
+        }
+    }
+
+    @Test fun wakeRuntimePassesUniqueMessageIdToDeliverAndAwait() = runTest {
+        val chat = mockk<me.ayuilos.miffan.service.ChatService>()
+        val thread = mockk<me.ayuilos.miffan.data.thread.ThreadService>()
+        val deliveredId = slot<Uuid>()
+        val awaitedId = slot<Uuid>()
+        val segmentId = Uuid.random()
+        val origin = MessageOrigin.Event("partner_replied", "小B 回复了", b.id, Uuid.random())
+        coEvery { thread.deliverFrom(origin, a.id, any(), segmentId, capture(deliveredId)) } returns segmentId
+        coEvery { chat.awaitDeliveredEvent(segmentId, capture(awaitedId)) } just Runs
+        val runtime = ChatServicePartnerRuntime(mockk(), mockk(), { chat }, { thread })
+        runtime.wake(origin, a.id, "B replied", segmentId)
+        assertEquals(deliveredId.captured, awaitedId.captured)
     }
 
 }

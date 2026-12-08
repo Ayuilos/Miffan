@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.yield
 import me.ayuilos.miffan.data.thread.ThreadListPrefs
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessagePart
@@ -78,7 +79,9 @@ internal class DefaultPartnerChatService(
     private val ownerJobs = ConcurrentHashMap<Uuid, MutableSet<Job>>()
     private val memberJobs = ConcurrentHashMap<Pair<Uuid, Uuid>, MutableSet<Job>>()
     private val managementLocks = ConcurrentHashMap<Uuid, Mutex>()
-    private val replies = ConcurrentHashMap<Uuid, MutableSet<Deferred<PartnerChatMessage>>>()
+    private val replies = ConcurrentHashMap<Uuid, MutableSet<Job>>()
+    private val pendingReplies = MutableStateFlow<Map<Uuid, Uuid>>(emptyMap())
+    private val failedReplies = MutableStateFlow<Map<Uuid, Uuid>>(emptyMap())
 
     /**
      * Summaries without the typing state. Group unread counts are recounted here, with a SQL count per
@@ -142,6 +145,12 @@ internal class DefaultPartnerChatService(
     override suspend fun revokeContact(a: Uuid, b: Uuid) {
         settingsStore.update { it.copy(partnerContactGrants = it.partnerContactGrants.filterNot { p -> p == PartnerPair.of(a, b) }) }
     }
+
+    override fun observePendingReplies(): Flow<Set<Uuid>> =
+        pendingReplies.map { it.keys }.distinctUntilChanged()
+
+    override fun observeFailedReplies(): Flow<Set<Uuid>> =
+        failedReplies.map { it.keys }.distinctUntilChanged()
 
     override suspend fun sendFromOwner(chatId: Uuid, text: String, mentions: List<Uuid>) {
         require(text.isNotBlank())
@@ -230,44 +239,65 @@ internal class DefaultPartnerChatService(
         val chain = trigger?.chain.orEmpty() + caller.assistantId
         val outgoing = PartnerChatMessage(Uuid.random(), chat.id, caller.assistantId, text, Instant.now(), exchange)
         if (!store.append(ChatMessage(outgoing, chain), reserveReply = true)) return refused("Exchange limit is 6 messages.")
-        // This lease is acquired while A's turn still owns its lease. B's job owns writeback too.
-        val release = try {
-            if (caller.chatId != chat.id) recordOutgoingPerspective(chat, outgoing)
-            runtime.keepAlive(caller.id)
-        } catch (e: Exception) {
-            withContext(NonCancellable) { store.abandonReply(outgoing.id) }
-            throw e
-        }
-        val task = scope.async(start = CoroutineStart.UNDISPATCHED) {
-            try { speak(chat.id, b, outgoing) }
-            catch (e: Exception) {
-                withContext(NonCancellable) { store.abandonReply(outgoing.id) }
-                if (e !is CancellationException) runtime.reportFailure(e, caller.id)
+        val background = caller.chatId == null
+        val task = withContext(NonCancellable) {
+            // This lease is acquired while A's turn still owns its lease. B's job owns writeback (and wake) too.
+            val release = try {
+                if (caller.chatId != chat.id) recordOutgoingPerspective(chat, outgoing)
+                runtime.keepAlive(caller.id)
+            } catch (e: Exception) {
+                store.abandonReply(outgoing.id)
                 throw e
-            } finally { release() }
-        }
-        val tasks = replies.getOrPut(chat.id) { ConcurrentHashMap.newKeySet() }
-        tasks.add(task)
-        task.invokeOnCompletion { tasks.remove(task) }
-        val reply = withTimeoutOrNull(replyTimeoutMillis) { task.await() }
-        if (reply != null) return result(PartnerMessageTool.STATUS_REPLIED, chat.id, b, reply.text)
-        if (caller.chatId == null) {
-            // Acquire before B completes/releases its turn, including persistence and the queued wake.
-            val releaseWake = runtime.keepAlive(caller.id)
-            scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                try {
-                    val late = task.await()
-                    if (chat.id !in deleted) {
-                        val name = partnerDisplayName(settingsStore.settingsFlow.value.getAssistantById(b))
-                        runtime.wake(MessageOrigin.Event("partner_replied", "$name 回复了", b, chat.id),
-                            caller.assistantId, "$name 在你们的私聊中回复了：\n${late.text}\n请处理这条回复，并按需要向主人汇报。", caller.id)
-                    }
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { runtime.reportFailure(e, caller.id) }
-                finally { releaseWake() }
             }
+            pendingReplies.update { it + (outgoing.id to chat.id) }
+            val job: Deferred<PartnerChatMessage?> = scope.async(start = CoroutineStart.UNDISPATCHED) {
+                var replied = false
+                try {
+                    if (background) yield()
+                    val reply = speak(chat.id, b, outgoing)
+                    replied = true
+                    pendingReplies.update { it - outgoing.id }
+                    if (background && chat.id !in deleted) {
+                        val name = partnerDisplayName(settingsStore.settingsFlow.value.getAssistantById(b))
+                        runtime.wake(
+                            MessageOrigin.Event("partner_replied", "$name 回复了", b, chat.id),
+                            caller.assistantId,
+                            "$name 在你们的私聊中回复了：\n${reply.text}\n请处理这条回复，并按需要向主人汇报。",
+                            caller.id,
+                        )
+                    }
+                    reply
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (!replied) failedReplies.update { it + (outgoing.id to chat.id) }
+                    runtime.reportFailure(e, caller.id)
+                    if (background) null else throw e
+                } finally {
+                    withContext(NonCancellable) {
+                        if (!replied) store.abandonReply(outgoing.id)
+                        pendingReplies.update { it - outgoing.id }
+                        release()
+                    }
+                }
+            }
+            val tasks = replies.getOrPut(chat.id) { ConcurrentHashMap.newKeySet() }
+            tasks.add(job)
+            job.invokeOnCompletion { tasks.remove(job) }
+            job
         }
-        return result(PartnerMessageTool.STATUS_PENDING, chat.id, b)
+        if (background) {
+            return result(
+                PartnerMessageTool.STATUS_PENDING,
+                chat.id,
+                b,
+                messageId = outgoing.id,
+                note = "Sent in the background. You will be notified automatically when the partner replies; do not poll or resend.",
+            )
+        }
+        val reply = withTimeoutOrNull(replyTimeoutMillis) { task.await() }
+        if (reply != null) return result(PartnerMessageTool.STATUS_REPLIED, chat.id, b, reply.text, messageId = outgoing.id)
+        return result(PartnerMessageTool.STATUS_PENDING, chat.id, b, messageId = outgoing.id)
     }
 
     private suspend fun sendToOwner(caller: Conversation, text: String): JsonObject {
@@ -481,6 +511,8 @@ internal class DefaultPartnerChatService(
         members.forEach { memberLocks.getOrPut(id to it) { Mutex() }.withLock { } }
         store.delete(id)
         typing.update { it - id }
+        pendingReplies.update { it.filterValues { chatId -> chatId != id } }
+        failedReplies.update { it.filterValues { chatId -> chatId != id } }
     }
     private suspend fun retainOrganization() {
         val ids = store.ids()
@@ -528,9 +560,18 @@ private fun refused(reason: String): JsonObject = buildJsonObject {
     put(PartnerMessageTool.RESULT_STATUS, PartnerMessageTool.STATUS_REFUSED)
     put("reason", reason)
 }
-private fun result(status: String, chatId: Uuid, partnerId: Uuid, reply: String? = null): JsonObject = buildJsonObject {
+private fun result(
+    status: String,
+    chatId: Uuid,
+    partnerId: Uuid,
+    reply: String? = null,
+    messageId: Uuid? = null,
+    note: String? = null,
+): JsonObject = buildJsonObject {
     put(PartnerMessageTool.RESULT_STATUS, status)
     put(PartnerMessageTool.RESULT_CHAT_ID, chatId.toString())
     put(PartnerMessageTool.RESULT_PARTNER_ID, partnerId.toString())
+    if (messageId != null) put(PartnerMessageTool.RESULT_MESSAGE_ID, messageId.toString())
     if (reply != null) put(PartnerMessageTool.RESULT_REPLY, reply)
+    if (note != null) put("note", note)
 }

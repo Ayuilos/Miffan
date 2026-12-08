@@ -165,6 +165,7 @@ class ThreadService(
         assistantId: Uuid,
         content: List<UIMessagePart>,
         segmentId: Uuid? = null,
+        messageId: Uuid = Uuid.random(),
     ): Uuid = routeMutex.withLock {
         requireNotNull(settingsStore.settingsFlow.first { !it.init }.getAssistantById(assistantId)) {
             "Assistant not found: $assistantId"
@@ -188,7 +189,7 @@ class ThreadService(
         }
         val start = TopicStart.AUTO.takeIf { candidates.isNotEmpty() && candidates.none { it.id == selected } }
         chatService.openThreadSegment(selected, assistantId, start)
-        chatService.sendMessage(selected, content, immediately = false, origin = origin)
+        chatService.sendMessage(selected, content, immediately = false, messageId = messageId, origin = origin)
         chatService.resumeMessageQueue(selected)
         selected
     }

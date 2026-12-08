@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.flowOf
@@ -790,12 +791,18 @@ class ChatService(
     }
 
     /** An event may queue behind an approval; keep its handoff lease until its turn settles. */
-    internal suspend fun awaitDeliveredEvent(conversationId: Uuid, origin: me.ayuilos.miffan.data.model.MessageOrigin.Event) {
+    internal suspend fun awaitDeliveredEvent(conversationId: Uuid, messageId: Uuid) {
         val session = getOrCreateSession(conversationId)
         session.acquire()
         try {
-            session.state.first { conversation -> conversation.currentMessageNodes.any { it.origin == origin } }
-            session.generationJob.first { it == null }
+            combine(session.state, session.closedFlow) { conversation, closed ->
+                closed || conversation.getMessageNodeByMessageId(messageId) != null
+            }.first { it }
+            if (!session.closedFlow.value) {
+                combine(session.generationJob, session.closedFlow) { job, closed ->
+                    closed || job == null
+                }.first { it }
+            }
         } finally { session.release() }
     }
 

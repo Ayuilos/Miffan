@@ -81,8 +81,9 @@ class ConversationSession(
 
     // 空闲检查任务
     private var idleCheckJob: Job? = null
-    @Volatile
-    private var closed = false
+    private val _closed = MutableStateFlow(false)
+    val closedFlow: StateFlow<Boolean> = _closed.asStateFlow()
+    private val closed: Boolean get() = _closed.value
 
     fun acquire(): Int = refCount.incrementAndGet().also {
         cancelIdleCheck()
@@ -236,7 +237,7 @@ class ConversationSession(
     }
 
     fun cleanup() {
-        closed = true
+        _closed.value = true
         pauseQueue()
         val job = _generationJob.value
         _generationJob.value = null
