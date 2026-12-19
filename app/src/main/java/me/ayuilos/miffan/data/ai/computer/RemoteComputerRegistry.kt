@@ -33,6 +33,7 @@ import kotlinx.io.asSink
 import kotlinx.io.asSource
 import kotlinx.io.buffered
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -55,6 +56,8 @@ data class ComputerPermissions(
     val screenRecording: Boolean,
     /** True once macOS direct ScreenCaptureKit capture is verified, or when the driver omits it. */
     val directCaptureReady: Boolean = true,
+    /** Timestamp reported by `direct_capture_verification.verified_at`, when present. */
+    val verifiedAt: String? = null,
 ) {
     val baseGranted: Boolean get() = accessibility && screenRecording
     val complete: Boolean get() = baseGranted && directCaptureReady
@@ -64,12 +67,17 @@ data class ComputerPermissions(
 class DirectCaptureConsentRequiredException(message: String) : IllegalStateException(message)
 
 internal fun parseComputerPermissions(report: JsonObject): ComputerPermissions {
-    val directStatus = report["direct_capture_status"]?.jsonPrimitive?.contentOrNull
-    val directVerified = report["direct_capture_verification"] is JsonObject
+    val directStatus = (report["direct_capture_status"] as? JsonPrimitive)?.contentOrNull
+    val verification = report["direct_capture_verification"] as? JsonObject
+    val verifiedAt = (verification?.get("verified_at") as? JsonPrimitive)?.contentOrNull
+    val hasVerificationError = report["direct_capture_verification_error"]?.let { it !is JsonNull } == true
     return ComputerPermissions(
-        accessibility = report["accessibility"]?.jsonPrimitive?.booleanOrNull == true,
-        screenRecording = report["screen_recording"]?.jsonPrimitive?.booleanOrNull == true,
-        directCaptureReady = directStatus == null || directStatus == "ready" || directVerified,
+        accessibility = (report["accessibility"] as? JsonPrimitive)?.booleanOrNull == true,
+        screenRecording = (report["screen_recording"] as? JsonPrimitive)?.booleanOrNull == true,
+        directCaptureReady = directStatus == null ||
+            directStatus == "ready" ||
+            (directStatus == "not_checked" && verification != null && !hasVerificationError),
+        verifiedAt = verifiedAt,
     )
 }
 
@@ -200,12 +208,11 @@ class RemoteComputerRegistry(
     }
 
     /**
-     * The remote cua-driver daemon's macOS grants; call it only for a Mac (Linux drivers answer
-     * with fields that do not apply). Null when the driver has no such check.
-     * [prompt] raises the system dialogs on the remote Mac for missing grants; the user answers
-     * them on that screen.
+     * The remote cua-driver daemon's macOS grants (read-only); call it only for a Mac (Linux
+     * drivers answer with fields that do not apply). Null when the driver has no such check.
+     * macOS permission prompts must be raised outside MCP via [RemoteScreenRepository.requestMacPermissions].
      */
-    suspend fun permissions(workspaceId: String, prompt: Boolean): ComputerPermissions? {
+    suspend fun permissions(workspaceId: String, prompt: Boolean = false): ComputerPermissions? {
         if (capabilities(workspaceId).tools.none { it.name == "check_permissions" }) return null
         val result = call(workspaceId, "check_permissions", buildJsonObject {
             put("prompt", prompt)
@@ -226,7 +233,7 @@ class RemoteComputerRegistry(
         val result = call(workspaceId, "get_desktop_state", buildJsonObject { put("max_image_dimension", 1280) })
         if (result.isError == true) {
             val text = result.errorText()
-            if ("direct_capture_consent_required" in text) throw DirectCaptureConsentRequiredException(text)
+            if (result.isDirectCaptureConsentRequired()) throw DirectCaptureConsentRequiredException(text)
             error(text)
         }
         return result.content.filterIsInstance<ImageContent>().lastOrNull()
@@ -321,6 +328,14 @@ class RemoteComputerRegistry(
 
 private fun CallToolResult.errorText() =
     content.filterIsInstance<TextContent>().joinToString("\n") { it.text }.ifBlank { "cua-driver error" }
+
+/** True when cua-driver skipped a macOS screenshot because direct capture consent has not been granted yet. */
+internal fun CallToolResult.isDirectCaptureConsentRequired(): Boolean {
+    if (isError != true) return false
+    val code = (structuredContent?.get("code") as? JsonPrimitive)?.contentOrNull
+    if (code == "direct_capture_consent_required") return true
+    return "direct_capture_consent_required" in errorText()
+}
 
 /** The driver's refusal for a session that ended; it names start_session as the way back. */
 internal fun CallToolResult.sessionEnded(): Boolean {

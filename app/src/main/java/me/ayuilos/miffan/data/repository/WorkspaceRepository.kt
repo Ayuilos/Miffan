@@ -1235,6 +1235,16 @@ class WorkspaceRepository(
         for (workspace in dao.getByRemoteHostId(id)) {
             try {
                 withRemoteWorkspace(workspace, recordOperation = false) { }
+                // Host changes (e.g. easy-mode password -> managed key switch) invalidate remote
+                // workspaces to DISABLED; restore READY once both SSH and the directory check pass.
+                if (workspace.shellStatus != WorkspaceShellStatus.READY.name &&
+                    hostDao.getById(id)?.connectionRevision == revision &&
+                    dao.getById(workspace.id)?.let {
+                        it.isRemote && it.remoteHostId == id && it.remotePath == workspace.remotePath
+                    } == true
+                ) {
+                    updateShellState(workspace.id, WorkspaceShellStatus.READY.name)
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {

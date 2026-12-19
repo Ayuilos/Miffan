@@ -88,6 +88,9 @@ internal fun ComputerShareStep(vm: ComputerSetupVM, state: ComputerSetupState, f
         // How a mini box is used is said on the next screen.
         if (!state.spaceOnly) SetupNote(HugeIcons.Shield01,
             stringResource(if (state.usesScreen) R.string.im_computer_share_note else R.string.im_computer_share_note_no_screen))
+        if (desktop && !state.partnerChecked && !state.busy && state.error != null) {
+            TextButton(onClick = vm::checkPartner) { Text(stringResource(R.string.im_computer_recheck)) }
+        }
     }
 }
 

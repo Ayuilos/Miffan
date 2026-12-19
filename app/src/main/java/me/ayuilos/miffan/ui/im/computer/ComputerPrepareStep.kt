@@ -129,7 +129,7 @@ internal fun ComputerReadyStep(vm: ComputerSetupVM, state: ComputerSetupState) {
             }
             ScreenRow(vm, state, stream, enablingStream = enablingStream, onEnableStream = { enablingStream = true })
             val screenOk = state.sessionReady && state.screenServiceReady
-            CuaRow(state, update, partnerUsing, statusPage, divider = state.isMac || optionalRows(state, stream),
+            CuaRow(state, update, partnerUsing, statusPage, divider = state.isMac || optionalRows(state),
                 onInstall = { installCommand = vm.cuaInstallCommand() }, onUpdate = { confirmUpdate = true },
                 onCancelWaiting = vm::cancelWaitingUpdate)
             if (state.isMac) {
@@ -149,16 +149,17 @@ internal fun ComputerReadyStep(vm: ComputerSetupVM, state: ComputerSetupState) {
                 val grants = state.permissions
                 ChecklistRow(when {
                     grants?.complete == true -> CheckState.DONE
-                    state.macAccount != null && state.cuaReady && state.task == ComputerSetupTask.CHECKING -> CheckState.WAITING
+                    state.macAccount != null && state.cuaReady && (state.task == ComputerSetupTask.CHECKING || state.waitingForMacPermissions) -> CheckState.WAITING
                     state.macAccount != null && state.cuaReady -> CheckState.TODO
                     else -> CheckState.LATER
                 }, stringResource(if (grants?.complete == true) R.string.im_computer_check_grants_done else R.string.im_computer_check_grants),
                     when {
                         grants?.complete == true -> null
+                        state.waitingForMacPermissions -> stringResource(R.string.im_computer_check_grants_waiting)
                         grants?.baseGranted == true && !grants.directCaptureReady -> stringResource(R.string.im_computer_check_grants_direct_capture_help)
                         else -> stringResource(R.string.im_computer_check_grants_help)
                     },
-                    divider = optionalRows(state, stream)) {
+                    divider = optionalRows(state)) {
                     if (grants?.complete != true) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Button(enabled = !state.busy, onClick = vm::requestMacPermissions) { Text(stringResource(R.string.im_computer_request_on_mac)) }
                         state.hostId?.let { hostId ->
@@ -216,9 +217,9 @@ internal fun ComputerReadyStep(vm: ComputerSetupVM, state: ComputerSetupState) {
 }
 
 /** Whether rows follow the required ones (so the last required row keeps its divider). */
-private fun optionalRows(state: ComputerSetupState, stream: RemoteStreamSetupState?): Boolean {
+private fun optionalRows(state: ComputerSetupState): Boolean {
     val probe = state.probe ?: return false
-    val streamRow = stream?.status?.installed == true && (probe.os == "linux" || probe.os == "macos")
+    val streamRow = probe.os == "linux" || probe.os == "macos"
     val clipboardRow = probe.os == "linux" && !probe.usesRdp && probe.clipboard.isNullOrBlank()
     return streamRow || clipboardRow
 }
@@ -267,13 +268,59 @@ private fun OptionalRows(vm: ComputerSetupVM, state: ComputerSetupState, stream:
                          enablingStream: Boolean, onEnableStream: () -> Unit) {
     val probe = state.probe ?: return
     val clipboardRow = probe.os == "linux" && !probe.usesRdp && probe.clipboard.isNullOrBlank()
-    if (stream?.status?.installed == true && (probe.os == "linux" || probe.os == "macos")) {
-        val on = stream.streamReady && stream.enabled == true
-        ChecklistRow(if (on) CheckState.DONE else CheckState.OPTIONAL,
+    if (probe.os == "linux" || probe.os == "macos") {
+        val status = stream?.status
+        val installed = status?.installed == true
+        val on = installed && stream.streamReady && stream.enabled == true
+        ChecklistRow(
+            if (on) CheckState.DONE else CheckState.OPTIONAL,
             stringResource(if (on) R.string.im_computer_check_hd_done else R.string.im_computer_check_hd),
-            if (on) null else stringResource(R.string.im_computer_check_hd_help), divider = clipboardRow) {
-            if (!on) SunshineControls(stream, macOS = probe.os == "macos", required = false, busy = state.busy || enablingStream,
-                onEnable = onEnableStream, onRecheck = vm::checkStream, onOpenSettings = vm::openSunshineSettings)
+            when {
+                on -> null
+                installed -> stringResource(R.string.im_computer_check_hd_help)
+                else -> stringResource(R.string.im_computer_stream_optional)
+            },
+            divider = clipboardRow,
+        ) {
+            when {
+                on -> Unit
+                installed -> SunshineControls(
+                    stream, macOS = probe.os == "macos", required = false,
+                    busy = state.busy || enablingStream, onEnable = onEnableStream,
+                    onRecheck = vm::checkStream, onOpenSettings = vm::openSunshineSettings,
+                )
+                stream == null -> Text(
+                    stringResource(R.string.workspace_screen_stream_checking),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                else -> SetupDisclosure(stringResource(R.string.im_computer_how_to)) {
+                    Text(
+                        stringResource(R.string.im_computer_sunshine_optional_install),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (stream.phase == RemoteStreamSetupPhase.CHECKING) {
+                        Text(
+                            stringResource(R.string.workspace_screen_stream_checking),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        val resources = LocalResources.current
+                        stream.error?.let {
+                            Text(
+                                remoteScreenSetupError(resources, it),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        TextButton(enabled = !state.busy && !enablingStream && !stream.busy, onClick = vm::checkStream) {
+                            Text(stringResource(R.string.im_computer_recheck))
+                        }
+                    }
+                }
+            }
         }
     }
     if (clipboardRow) {

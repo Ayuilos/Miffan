@@ -115,27 +115,29 @@ public static class MiffanCuaBridge {
         const string baseArgs = "mcp --socket \\\\.\\pipe\\cua-driver";
         try {
             var info = new ProcessStartInfo(exe, "manifest") {
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Utf8, StandardErrorEncoding = Utf8
             };
             using (var probe = Process.Start(info)) {
+                try { probe.StandardInput.Close(); } catch {}
                 var stdout = Task.Run(() => { try { return probe.StandardOutput.ReadToEnd(); } catch { return ""; } });
                 var stderr = Task.Run(() => { try { return probe.StandardError.ReadToEnd(); } catch { return ""; } });
-                if (!probe.WaitForExit(5000)) { try { probe.Kill(); } catch {} return baseArgs; }
+                if (!probe.WaitForExit(2000)) { try { probe.Kill(); } catch {} return baseArgs; }
                 if (probe.ExitCode != 0 || !stdout.Wait(1000)) return baseArgs;
                 stderr.Wait(1000);
                 return SupportsLegacyMcp(stdout.Result) ? baseArgs + " --legacy-mcp" : baseArgs;
             }
         } catch { return baseArgs; }
     }
-    static void Serve(NamedPipeServerStream pipe, string root, string exe, int session) {
+    static void Serve(NamedPipeServerStream pipe, string root, string exe, string mcpArgs, int session) {
         Process child=null;
         try {
             var auth=Task.Run(()=>ReadLine(pipe,128));
             if (!auth.Wait(5000)) return;
             string[] parts=auth.Result.Split(' ');
             if(parts.Length!=2 || !DesktopAvailable(session) || !Consume(root,parts[0],parts[1])) return;
-            var start=new ProcessStartInfo(exe,McpArguments(exe)) {
+            var start=new ProcessStartInfo(exe,mcpArgs) {
                 UseShellExecute=false, CreateNoWindow=true, RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true,
                 StandardOutputEncoding=Utf8, StandardErrorEncoding=Utf8
             };
@@ -155,6 +157,7 @@ public static class MiffanCuaBridge {
     }
     public static void Run(string name, string root, string exe, string sid, int session, int idleSeconds) {
         if(WindowsIdentity.GetCurrent().User.Value!=sid || Process.GetCurrentProcess().SessionId!=session || Integrity()!=8192 || !DesktopAvailable(session)) throw new IOException("Bridge requires a Limited unlocked console session");
+        string mcpArgs = McpArguments(exe);
         Touch(); NamedPipeServerStream listener=Create(name,sid,true);
         try {
             while(true) {
@@ -168,7 +171,7 @@ public static class MiffanCuaBridge {
                 // Keep at least one instance alive throughout, preventing name takeover.
                 listener=Create(name,sid,false);
                 clients[connected]=0; Interlocked.Increment(ref active);
-                Task.Run(()=>Serve(connected,root,exe,session));
+                Task.Run(()=>Serve(connected,root,exe,mcpArgs,session));
             }
         } finally {
             listener.Dispose();

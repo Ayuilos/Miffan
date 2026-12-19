@@ -51,7 +51,9 @@ import java.net.UnknownHostException
 
 internal fun remoteScreenSetupError(resources: Resources, error: Throwable): String =
     error.relaySessionClose()?.let { relayScreenEnded(resources, it.reason) }
-    ?: if (error is RemoteStreamCertificateChangedException) resources.getString(R.string.workspace_screen_stream_certificate_changed)
+    ?: if (error is me.ayuilos.miffan.data.ai.computer.DirectCaptureConsentRequiredException)
+        resources.getString(R.string.im_computer_direct_capture_consent_required)
+    else if (error is RemoteStreamCertificateChangedException) resources.getString(R.string.workspace_screen_stream_certificate_changed)
     else when ((error as? RemoteScreenUnavailableException)?.problem) {
         RemoteScreenProblem.NO_WORKSPACE -> resources.getString(R.string.workspace_screen_no_workspace)
         RemoteScreenProblem.NO_GRAPHICAL_SESSION -> resources.getString(R.string.workspace_screen_no_session)

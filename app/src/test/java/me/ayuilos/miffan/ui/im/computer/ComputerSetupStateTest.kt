@@ -1,6 +1,7 @@
 package me.ayuilos.miffan.ui.im.computer
 
 import me.ayuilos.miffan.data.ai.computer.ComputerPermissions
+import me.ayuilos.miffan.data.ai.computer.isDirectCaptureConsentRequired
 import me.ayuilos.miffan.data.repository.RemoteMachineProbe
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -90,6 +91,26 @@ class ComputerSetupStateTest {
         // Live probe returned ready without verification file.
         val ready = parse("""{"accessibility":true,"screen_recording":true,"direct_capture_status":"ready"}""")
         assertTrue(ready.complete)
+        // Explicit failure status or verification error overrides a stale verification object.
+        val failed = parse("""{"accessibility":true,"screen_recording":true,"direct_capture_status":"probe_failed","direct_capture_verification":{"bundle_id":"com.trycua.driver","verified_at":"2026-12-07T00:00:00Z"}}""")
+        assertFalse(failed.directCaptureReady)
+        assertFalse(failed.complete)
+        val errored = parse("""{"accessibility":true,"screen_recording":true,"direct_capture_status":"not_checked","direct_capture_verification":{"bundle_id":"com.trycua.driver","verified_at":"2026-12-07T00:00:00Z"},"direct_capture_verification_error":"corrupt"}""")
+        assertFalse(errored.directCaptureReady)
+        // Non-primitive fields never throw.
+        val weird = parse("""{"accessibility":[],"screen_recording":{},"direct_capture_status":{}}""")
+        assertFalse(weird.accessibility)
+        assertFalse(weird.screenRecording)
+        assertTrue(weird.directCaptureReady)
+        // Structured direct_capture_consent_required error code is detected even without prose.
+        val structuredRefusal = io.modelcontextprotocol.kotlin.sdk.types.CallToolResult(
+            content = listOf(io.modelcontextprotocol.kotlin.sdk.types.TextContent("skipped")),
+            isError = true,
+            structuredContent = kotlinx.serialization.json.buildJsonObject {
+                put("code", kotlinx.serialization.json.JsonPrimitive("direct_capture_consent_required"))
+            },
+        )
+        assertTrue(structuredRefusal.isDirectCaptureConsentRequired())
     }
 
     @Test

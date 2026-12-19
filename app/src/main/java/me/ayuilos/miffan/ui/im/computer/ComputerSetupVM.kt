@@ -135,10 +135,10 @@ enum class ComputerSetupTask {
     RELAY,
 }
 
-/** Reads the Mac's grants every few seconds for about two minutes after asking for them. */
+/** Reads the Mac's grants every few seconds for just over three minutes (matching `permissions grant`). */
 private const val PERMISSION_WATCH_INTERVAL_MS = 3_000L
 private const val DOCKER_INSTALL_POLL_MILLIS = 3_000L
-private const val PERMISSION_WATCH_ROUNDS = 40
+private const val PERMISSION_WATCH_ROUNDS = 65
 
 /** Tries with the key when the user comes back from the computer; few, so sshd's failure limits stay far away. */
 private const val QUIET_KEY_TRIES = 4
@@ -189,6 +189,8 @@ data class ComputerSetupState(
     val install: RemoteCommandOutcome? = null,
     /** macOS grants of the remote cua-driver; null on Linux or before checking. */
     val permissions: ComputerPermissions? = null,
+    /** True while polling after `requestMacPermissions()` launched the Mac permission flow. */
+    val waitingForMacPermissions: Boolean = false,
     /** The account Screen Sharing signs in with on a Mac, once saved. */
     val macAccount: String? = null,
     /** What the partner saw in the read-only check. */
@@ -395,6 +397,10 @@ class ComputerSetupVM(
     /** Miffan's key, authorized through the session the password opens; see [switchToKey]. */
     private var keyToAuthorize: String? = null
     private var permissionWatch: Job? = null
+    /** Workspace whose direct-capture consent was explicitly rejected by `get_desktop_state`. */
+    private var consentMissingForWorkspace: String? = null
+    private var rejectedVerificationAt: String? = null
+    private var directCaptureProbeAttemptedFor: String? = null
     private var quietKeyTries = 0
     /** A computer saved in this setup under a guessed name, renamed once it says what it is called. */
     private var guessedNameHostId: String? = null
@@ -944,6 +950,7 @@ class ComputerSetupVM(
     /** Checks again; on the status page also asks for a newer cua-driver afresh. */
     fun reprobe() = run(ComputerSetupTask.PREPARING) {
         _state.value.hostId?.let(cuaUpdates::clear)
+        directCaptureProbeAttemptedFor = null
         probe(freshUpdateCheck = true)
     }
 
@@ -959,10 +966,11 @@ class ComputerSetupVM(
         val machineDone = start.sessionReady && start.cuaReady && (start.isWindows || start.screenServiceReady)
         if (machineDone) {
             if (!start.isMac || !start.macAccountReady || start.grantsReady) return
+            if (permissionWatch?.isActive == true) return
             val workspaceId = start.workspaceId ?: return
             viewModelScope.launch {
                 val grants = try {
-                    registry.permissions(workspaceId, prompt = false)
+                    readMacPermissions(workspaceId, allowScreenshotProbe = false)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -976,6 +984,7 @@ class ComputerSetupVM(
             return
         }
         val hostId = start.hostId ?: return
+        val previousRevision = start.hostRevision
         viewModelScope.launch {
             val host = workspaces.getHostById(hostId) ?: return@launch
             val probe = try {
@@ -990,7 +999,12 @@ class ComputerSetupVM(
                 if (it.busy || it.step != ComputerSetupStep.READY || it.hostId != hostId) it
                 else it.copy(probe = probe, hostRevision = host.connectionRevision).also { changed = true }
             }
-            if (changed) afterProbe()
+            if (changed) {
+                if (host.connectionRevision != previousRevision && probe.os in setOf("linux", "macos", "windows")) {
+                    streamSetup.check(host.id, host.connectionRevision)
+                }
+                afterProbe()
+            }
         }
     }
 
@@ -1031,33 +1045,89 @@ class ComputerSetupVM(
      */
     fun requestMacPermissions() = run(ComputerSetupTask.CHECKING) {
         val workspaceId = requireNotNull(_state.value.workspaceId)
+        directCaptureProbeAttemptedFor = null
         screens.requestMacPermissions(workspaceId)
-        val grants = runCatching { registry.permissions(workspaceId, prompt = false) }.getOrNull()
-        if (grants != null) _state.update { it.copy(permissions = grants) }
+        val grants = runCatching { readMacPermissions(workspaceId, allowScreenshotProbe = false) }.getOrNull()
+        if (grants != null) {
+            _state.update {
+                if (it.workspaceId == workspaceId && it.permissions?.complete != true) it.copy(permissions = grants) else it
+            }
+        }
         if (_state.value.permissions?.complete != true) watchMacPermissions(workspaceId)
     }
 
     private fun watchMacPermissions(workspaceId: String) {
         permissionWatch?.cancel()
+        _state.update { if (it.workspaceId == workspaceId) it.copy(waitingForMacPermissions = true) else it }
         permissionWatch = viewModelScope.launch {
-            repeat(PERMISSION_WATCH_ROUNDS) {
-                delay(PERMISSION_WATCH_INTERVAL_MS)
-                val current = _state.value
-                if (current.step != ComputerSetupStep.READY || current.workspaceId != workspaceId) return@launch
-                if (current.busy) return@repeat
-                val grants = try {
-                    registry.permissions(workspaceId, prompt = false)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    return@repeat
-                } ?: return@launch
-                _state.update {
-                    if (it.workspaceId == workspaceId && it.permissions?.complete != true) it.copy(permissions = grants) else it
+            try {
+                repeat(PERMISSION_WATCH_ROUNDS) {
+                    delay(PERMISSION_WATCH_INTERVAL_MS)
+                    val current = _state.value
+                    if (current.step != ComputerSetupStep.READY || current.workspaceId != workspaceId || current.spaceOnly) return@launch
+                    if (current.busy) return@repeat
+                    val grants = try {
+                        readMacPermissions(workspaceId, allowScreenshotProbe = false)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        return@repeat
+                    } ?: return@launch
+                    _state.update {
+                        if (it.workspaceId == workspaceId && !it.busy && !it.spaceOnly && it.permissions?.complete != true) {
+                            it.copy(permissions = grants)
+                        } else it
+                    }
+                    if (grants.complete) return@launch
                 }
-                if (grants.complete) return@launch
+            } finally {
+                _state.update { if (it.workspaceId == workspaceId) it.copy(waitingForMacPermissions = false) else it }
             }
         }
+    }
+
+    /**
+     * Reads macOS grants via MCP (read-only). `check_permissions(prompt=false)` never probes
+     * ScreenCaptureKit and reports `"not_checked"` when no verification file exists (e.g. macOS
+     * 13/14 manual grants or upgraded Macs); when base grants are on, run a single non-prompting
+     * screenshot probe so those Macs are not falsely stuck. If `get_desktop_state` explicitly
+     * refused direct capture, keep `directCaptureReady = false` until a fresh verification
+     * timestamp arrives or an explicit probe succeeds.
+     */
+    private suspend fun readMacPermissions(workspaceId: String, allowScreenshotProbe: Boolean): ComputerPermissions? {
+        val raw = registry.permissions(workspaceId, prompt = false) ?: return null
+        val consentMissing = consentMissingForWorkspace == workspaceId
+        if (consentMissing) {
+            val freshVerification = raw.directCaptureReady && raw.verifiedAt != null && raw.verifiedAt != rejectedVerificationAt
+            if (freshVerification) {
+                consentMissingForWorkspace = null
+                rejectedVerificationAt = null
+                directCaptureProbeAttemptedFor = null
+                return raw
+            }
+            if (!allowScreenshotProbe) return raw.copy(directCaptureReady = false)
+        }
+        val needsProbe = (raw.baseGranted && !raw.directCaptureReady) || (consentMissing && allowScreenshotProbe)
+        if (needsProbe && (allowScreenshotProbe || directCaptureProbeAttemptedFor != workspaceId)) {
+            directCaptureProbeAttemptedFor = workspaceId
+            try {
+                registry.desktopScreenshot(workspaceId)
+                if (consentMissingForWorkspace == workspaceId) {
+                    consentMissingForWorkspace = null
+                    rejectedVerificationAt = null
+                }
+                return raw.copy(directCaptureReady = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: me.ayuilos.miffan.data.ai.computer.DirectCaptureConsentRequiredException) {
+                consentMissingForWorkspace = workspaceId
+                rejectedVerificationAt = raw.verifiedAt
+                return raw.copy(directCaptureReady = false)
+            } catch (_: Exception) {
+                return if (consentMissing) raw.copy(directCaptureReady = false) else raw
+            }
+        }
+        return if (consentMissing) raw.copy(directCaptureReady = false) else raw
     }
 
     /**
@@ -1169,8 +1239,9 @@ class ComputerSetupVM(
                 screens.setScreenEnabled(host.id, true)
             }
             if (_state.value.permissions?.complete != true) {
-                val grants = runCatching { registry.permissions(requireNotNull(state.workspaceId), prompt = false) }.getOrNull()
-                _state.update { it.copy(permissions = grants ?: it.permissions) }
+                val workspaceId = requireNotNull(state.workspaceId)
+                val grants = runCatching { readMacPermissions(workspaceId, allowScreenshotProbe = true) }.getOrNull()
+                _state.update { if (it.workspaceId == workspaceId && it.permissions?.complete != true) it.copy(permissions = grants ?: it.permissions) else it }
             }
         } else if (!host.screenEnabled) {
             // A screen the user already set up in professional mode keeps its settings.
@@ -1188,9 +1259,16 @@ class ComputerSetupVM(
         val png = try {
             registry.desktopScreenshot(workspaceId)
         } catch (error: me.ayuilos.miffan.data.ai.computer.DirectCaptureConsentRequiredException) {
+            consentMissingForWorkspace = workspaceId
+            rejectedVerificationAt = _state.value.permissions?.verifiedAt
+            directCaptureProbeAttemptedFor = workspaceId
             _state.update { it.copy(permissions = it.permissions?.copy(directCaptureReady = false)) }
             throw error
         } ?: error("cua-driver returned no screenshot")
+        if (consentMissingForWorkspace == workspaceId) {
+            consentMissingForWorkspace = null
+            rejectedVerificationAt = null
+        }
         val bitmap = withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(png, 0, png.size) }
             ?: error("Unreadable screenshot")
         _state.update { it.copy(partnerView = bitmap, partnerChecked = true) }

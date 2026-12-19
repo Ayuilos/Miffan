@@ -45,7 +45,7 @@ class RemoteHelperContractTest {
                     assertEquals(12, it.host?.cpus)
                 }
                 name.startsWith("probe") -> parseHelperProbe(output).let {
-                    assertEquals(file.path, if (windows) 26 else 61, it.helper)
+                    assertEquals(file.path, if (windows) 27 else 62, it.helper)
                     assertEquals(if (windows) "windows" else if (name == "probe-macos") "macos" else "linux", it.os)
                     assertEquals("Fixture Desktop", it.hostname)
                     assertTrue(it.session.present)

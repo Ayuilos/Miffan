@@ -20,6 +20,8 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
+import me.ayuilos.miffan.data.ai.computer.DirectCaptureConsentRequiredException
+import me.ayuilos.miffan.data.ai.computer.isDirectCaptureConsentRequired
 import me.ayuilos.miffan.data.repository.relay.relaySessionClose
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
@@ -197,6 +199,8 @@ class SnapshotDesktopSession internal constructor(
                 throw cancelled
             } catch (error: IOException) {
                 throw error // The helper or the channel is gone.
+            } catch (error: DirectCaptureConsentRequiredException) {
+                throw error // Missing macOS consent will not pass on retry.
             } catch (error: Throwable) {
                 // One slow or failed capture is not the end; three in a row are.
                 if (++failures >= 3) throw error
@@ -240,7 +244,11 @@ class SnapshotDesktopSession internal constructor(
             "max_image_dimension" to JsonPrimitive(wanted.maxDimension),
             "screenshot_out_file" to JsonPrimitive(shotPath),
         )))
-        check(result.isError != true) { result.text().ifBlank { "cua-driver could not capture the desktop" } }
+        if (result.isError == true) {
+            val text = result.text().ifBlank { "cua-driver could not capture the desktop" }
+            if (result.isDirectCaptureConsentRequired()) throw DirectCaptureConsentRequiredException(text)
+            error(text)
+        }
         // A driver that ignores the output file returns the PNG itself.
         result.content.filterIsInstance<ImageContent>().lastOrNull()?.let { image ->
             val bytes = Base64.decode(image.data, Base64.DEFAULT)

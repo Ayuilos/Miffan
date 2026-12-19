@@ -9,6 +9,8 @@
 #   miffan cua              run `cua-driver mcp` (MCP over stdio) inside the session
 #   miffan cua check-update ask cua-driver whether a newer release exists (one line of JSON)
 #   miffan cua install      install or update cua-driver through the computer's own proxy
+#   miffan cua grant-permissions
+#                           macOS: launch `cua-driver permissions grant` detached outside MCP
 #   miffan vnc start|stop|status
 #                           manage a VNC server only this user can reach (JSON on stdout)
 #   miffan rdp start        password on stdin; safe per-user RDP startup (JSON)
@@ -26,7 +28,7 @@
 #   miffan window probe|list|focus|resize|shots|serve|locate|authorize|install-extension|uninstall-extension|revoke
 #                           one window of a Linux desktop on the phone (niri, KDE, GNOME, X11), video and input
 
-MIFFAN_HELPER_VERSION=61
+MIFFAN_HELPER_VERSION=62
 MIFFAN_CUA_MIN_VERSION=0.34.0
 
 set -u
@@ -188,6 +190,17 @@ utf8_ctype() {
     export LC_CTYPE="$ctype"
 }
 
+# cua-driver 0.77+ serves a packed 4-tool MCP surface by default; Miffan expects the legacy
+# flat tool names (check_permissions, get_desktop_state, hotkey, click, ...). Detect --legacy-mcp
+# from `manifest` so older releases without the flag keep running plain `cua-driver mcp`.
+cua_supports_legacy_mcp() {
+    manifest=$("$1" manifest 2>/dev/null) || return 1
+    case "$manifest" in
+        *'"--legacy-mcp"'*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # Sunshine posts keys with modifier flags only, and macOS matches Control+arrow system shortcuts
 # only with the fn flag a real arrow key carries, so these go through cua-driver's daemon (which
 # holds the Accessibility grant) with fn added. Exit 127 when cua-driver is missing.
@@ -248,7 +261,11 @@ mac_shortcut_mcp() {
         # Hold the request FIFO open read-write so the background child's `< "$ms_fifo"` never blocks
         # before opening `> "$ms_out"`, while keeping `"$ms_out"` single-writer for clean EOF on crash.
         exec 3<>"$ms_fifo"
-        "$1" mcp < "$ms_fifo" > "$ms_out" 2>"$ms_errfile" &
+        if cua_supports_legacy_mcp "$1"; then
+            "$1" mcp --legacy-mcp < "$ms_fifo" > "$ms_out" 2>"$ms_errfile" &
+        else
+            "$1" mcp < "$ms_fifo" > "$ms_out" 2>"$ms_errfile" &
+        fi
         ms_pid=$!
         mac_shortcut_mcp_talk "$ms_fifo" "$2" < "$ms_out"
         ms_rc=$?
@@ -4219,27 +4236,33 @@ cua_version() {
     "$1" --version 2>/dev/null | head -n 1 | sed -n 's/.*cua-driver \([0-9][0-9.]*\).*/\1/p'
 }
 
-# cua-driver 0.77+ serves a packed 4-tool MCP surface by default; Miffan expects the legacy
-# flat tool names (check_permissions, get_desktop_state, click, ...). Detect --legacy-mcp from
-# `manifest` so older releases without the flag keep running plain `cua-driver mcp`.
-cua_supports_legacy_mcp() {
-    manifest=$("$1" manifest 2>/dev/null) || return 1
-    case "$manifest" in
-        *'"--legacy-mcp"'*) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
 # Starts `cua-driver permissions grant` outside the MCP tool path (0.77+ refuses prompt=true on
 # MCP). Detached because the interactive grant flow may wait up to 3 minutes for the user.
 cua_grant_permissions() {
     [ "$(os)" = macos ] || { echo "cua grant-permissions is only for macOS" >&2; return 2; }
     cua=$(cua_path) || { echo "cua-driver not found" >&2; return 127; }
+    dir=$(runtime_dir) || return 1
+    pidfile="$dir/cua-grant.pid"
+    if [ -r "$pidfile" ]; then
+        old_pid=$(cat "$pidfile" 2>/dev/null || true)
+        case "$old_pid" in
+            ''|*[!0-9]*) ;;
+            *)
+                if kill -0 "$old_pid" 2>/dev/null; then
+                    cmd=$(ps -p "$old_pid" -o args= 2>/dev/null || true)
+                    case "$cmd" in
+                        *permissions\ grant*) return 0 ;;
+                    esac
+                fi
+                ;;
+        esac
+    fi
     if command -v nohup >/dev/null 2>&1; then
         nohup "$cua" permissions grant </dev/null >/dev/null 2>&1 &
     else
         "$cua" permissions grant </dev/null >/dev/null 2>&1 &
     fi
+    printf '%s\n' "$!" > "$pidfile"
 }
 
 # cua-driver's own release check, fresh rather than from its on-disk cache, flattened to one line
@@ -7273,6 +7296,7 @@ case "${1:-}" in
         if [ "${2:-}" = check-update ]; then cua_check_update; exit 0; fi
         if [ "${2:-}" = install ]; then cua_install; exit $?; fi
         if [ "${2:-}" = grant-permissions ]; then cua_grant_permissions; exit $?; fi
+        if [ -n "${2:-}" ]; then echo "usage: miffan cua [check-update|install|grant-permissions]" >&2; exit 2; fi
         [ "$(os)" = macos ] || load_session_env || { echo "no graphical session" >&2; exit 1; }
         [ "$(session_type)" = wayland ] && export CUA_DRIVER_RS_ENABLE_WAYLAND=1
         [ "$(os)" = macos ] || utf8_ctype

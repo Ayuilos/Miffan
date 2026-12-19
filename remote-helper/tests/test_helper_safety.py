@@ -325,17 +325,23 @@ with tempfile.TemporaryDirectory(prefix="cua-legacy-mcp-") as tmp:
     assert cua_args(FIXTURE_LEGACY_MCP="1") == "mcp --legacy-mcp"
     assert cua_args() == "mcp"
     assert cua_args(FIXTURE_LEGACY_MCP="1", FIXTURE_MANIFEST_FAIL="1") == "mcp"
-    print("PASS: cua-driver receives --legacy-mcp only when manifest advertises it")
+    res_unknown = subprocess.run(["sh", str(HELPER), "cua", "bogus"], text=True, capture_output=True,
+                                 env=dict(os.environ, HOME=str(root), PATH=str(root) + os.pathsep + os.environ["PATH"]), timeout=10)
+    assert res_unknown.returncode == 2
+    print("PASS: cua-driver receives --legacy-mcp only when manifest advertises it; unknown subcommand exits 2")
 
-# `miffan cua grant-permissions` launches `cua-driver permissions grant` detached on macOS.
+# `miffan cua grant-permissions` launches `cua-driver permissions grant` detached on macOS with pidfile dedupe.
 with tempfile.TemporaryDirectory(prefix="cua-grant-") as tmp:
     root = Path(tmp)
-    marker = root / "grant-args"
+    marker = root / "grant-count"
     mock = root / "mock"
     mock.write_text(f'''#!/bin/sh
 case "$(basename "$0")" in
     uname) [ "${{1:-}}" = -s ] && echo "${{FIXTURE_OS:-Darwin}}" || echo arm64 ;;
-    cua-driver) printf '%s\\n' "$*" > "{marker}" ;;
+    cua-driver)
+        printf '%s\\n' "$*" >> "{marker}"
+        sleep 1
+        ;;
 esac
 ''')
     mock.chmod(0o755)
@@ -348,11 +354,16 @@ esac
         if marker.exists():
             break
         import time; time.sleep(0.05)
-    assert marker.read_text().strip() == "permissions grant", marker.read_text()
+    # A second immediate call must be deduplicated by the pidfile while the first still runs.
+    res2 = subprocess.run(["sh", str(HELPER), "cua", "grant-permissions"], text=True, capture_output=True, env=env, timeout=10)
+    assert res2.returncode == 0, res2.stderr
+    import time; time.sleep(0.15)
+    lines = marker.read_text().splitlines()
+    assert lines == ["permissions grant"], lines
     res_linux = subprocess.run(["sh", str(HELPER), "cua", "grant-permissions"], text=True, capture_output=True,
                                env=dict(env, FIXTURE_OS="Linux"), timeout=10)
     assert res_linux.returncode == 2
-    print("PASS: cua grant-permissions runs permissions grant detached on macOS and refuses non-macOS")
+    print("PASS: cua grant-permissions runs detached once on macOS and refuses non-macOS")
 
 # `miffan mac-shortcut` triggers Mission Control / App Windows natively via LaunchServices (`open`)
 # when available (avoiding cua-driver's cursor overlay and macOS Launch Constraints), uses
@@ -375,7 +386,12 @@ case "$(basename "$0")" in
             fi
             exit 0
         fi
+        if [ "${1:-}" = manifest ]; then
+            [ -n "${FIXTURE_LEGACY_MCP:-}" ] && printf '%s\n' '{"subcommands":[{"name":"mcp","args":[{"name":"--legacy-mcp"}]}]}' || printf '%s\n' '{"subcommands":[{"name":"mcp","args":[]}]}'
+            exit 0
+        fi
         if [ "${1:-}" = mcp ]; then
+            printf '%s\n' "$*" > "$HOME/mcp-args"
             : > "$HOME/mcp-log"
             [ "${FIXTURE_MCP_MODE:-}" = crash ] && { echo "mcp crashed" >&2; exit 1; }
             while IFS= read -r line; do
@@ -472,6 +488,12 @@ with tempfile.TemporaryDirectory(prefix="mac-shortcut-") as tmp:
         messages = [json.loads(line) for line in (root / "mcp-log").read_text().splitlines() if line.strip()]
         assert [m["method"] for m in messages] == ["initialize", "notifications/initialized", "tools/call"]
         assert messages[2]["params"] == {"name": "hotkey", "arguments": {"scope": "desktop", "keys": ["ctrl", "fn", key]}}
+        assert (root / "mcp-args").read_text().strip() == "mcp"
+    # With a 0.77+ manifest, mac_shortcut_mcp also passes --legacy-mcp.
+    (root / "mcp-args").unlink(missing_ok=True)
+    result = shortcut("desktop-left", FIXTURE_NO_DAEMON="1", FIXTURE_LEGACY_MCP="1")
+    assert result.returncode == 0, result.stderr
+    assert (root / "mcp-args").read_text().strip() == "mcp --legacy-mcp"
     # MCP tool error, JSON-RPC error, and immediate MCP crash all exit non-zero without hanging.
     for mode in ("tool_error", "rpc_error", "crash"):
         result = shortcut("app-windows", FIXTURE_NO_DAEMON="1", FIXTURE_MCP_MODE=mode)

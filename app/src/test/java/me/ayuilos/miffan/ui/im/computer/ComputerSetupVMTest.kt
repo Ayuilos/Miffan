@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -578,7 +579,7 @@ class ComputerSetupVMTest {
     }
 
     @Test
-    fun `requestMacPermissions runs the trusted helper flow instead of MCP prompt=true`() = runTest {
+    fun `requestMacPermissions runs the trusted helper flow and polls until granted`() = runTest {
         val f = Fixture()
         val macProbe = f.probe.copy(
             os = "macos", session = RemoteMachineProbe.Session(present = true, type = "quartz"),
@@ -587,8 +588,9 @@ class ComputerSetupVMTest {
         coEvery { f.screens.probeHost("host", any()) } returns macProbe
         coEvery { f.screens.requestMacPermissions(f.workspaceId) } returns Unit
         coEvery { f.registry.permissions(f.workspaceId, false) } returnsMany listOf(
-            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true, directCaptureReady = false),
-            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true, directCaptureReady = true),
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(false, false, directCaptureReady = false),
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(false, false, directCaptureReady = false),
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true, directCaptureReady = true, verifiedAt = "2026-12-19T12:00:00Z"),
         )
 
         val vm = vm(f)
@@ -599,13 +601,19 @@ class ComputerSetupVMTest {
 
         vm.requestMacPermissions()
         runCurrent()
+        assertFalse(vm.state.value.ready)
+        assertTrue(vm.state.value.waitingForMacPermissions)
+
+        advanceTimeBy(3_000L)
+        runCurrent()
         assertTrue(vm.state.value.ready)
+        assertFalse(vm.state.value.waitingForMacPermissions)
         coVerify(exactly = 1) { f.screens.requestMacPermissions(f.workspaceId) }
         coVerify(exactly = 0) { f.registry.permissions(f.workspaceId, true) }
     }
 
     @Test
-    fun `checkPartner marks direct capture unready when screenshot requires consent`() = runTest {
+    fun `afterProbe probes screenshot once when base grants are on without verification file`() = runTest {
         val f = Fixture()
         val macProbe = f.probe.copy(
             os = "macos", session = RemoteMachineProbe.Session(present = true, type = "quartz"),
@@ -613,7 +621,31 @@ class ComputerSetupVMTest {
         )
         coEvery { f.screens.probeHost("host", any()) } returns macProbe
         coEvery { f.registry.permissions(f.workspaceId, false) } returns
-            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true, directCaptureReady = true)
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true, directCaptureReady = false)
+        coEvery { f.registry.desktopScreenshot(f.workspaceId) } returns byteArrayOf(1, 2, 3)
+
+        val vm = vm(f)
+        vm.pickNearby(nearby(NearbySystem.MAC))
+        vm.signIn("ekk", "password")
+        runCurrent()
+
+        assertTrue(vm.state.value.ready)
+        coVerify(exactly = 1) { f.registry.desktopScreenshot(f.workspaceId) }
+    }
+
+    @Test
+    fun `checkPartner downgrade survives quietRecheck with stale verification until fresh grant arrives`() = runTest {
+        val f = Fixture()
+        val macProbe = f.probe.copy(
+            os = "macos", session = RemoteMachineProbe.Session(present = true, type = "quartz"),
+            vnc = RemoteMachineProbe.Vnc(server = "macos-screen-sharing", running = true),
+        )
+        coEvery { f.screens.probeHost("host", any()) } returns macProbe
+        coEvery { f.registry.permissions(f.workspaceId, false) } returnsMany listOf(
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true, directCaptureReady = true, verifiedAt = "old"),
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true, directCaptureReady = true, verifiedAt = "old"),
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true, directCaptureReady = true, verifiedAt = "new"),
+        )
         coEvery { f.registry.desktopScreenshot(f.workspaceId) } throws
             me.ayuilos.miffan.data.ai.computer.DirectCaptureConsentRequiredException("direct_capture_consent_required")
 
@@ -627,6 +659,17 @@ class ComputerSetupVMTest {
         runCurrent()
         assertTrue(vm.state.value.error is me.ayuilos.miffan.data.ai.computer.DirectCaptureConsentRequiredException)
         assertEquals(false, vm.state.value.permissions?.directCaptureReady)
+
+        // Stale verification timestamp must NOT flip READY back to green.
+        vm.quietRecheck()
+        runCurrent()
+        assertFalse(vm.state.value.ready)
+        assertEquals(false, vm.state.value.permissions?.directCaptureReady)
+
+        // Fresh verification timestamp clears the sticky downgrade.
+        vm.quietRecheck()
+        runCurrent()
+        assertTrue(vm.state.value.ready)
     }
 
     @Test
