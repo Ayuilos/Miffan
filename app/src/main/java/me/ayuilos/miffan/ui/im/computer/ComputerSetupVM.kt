@@ -436,7 +436,14 @@ class ComputerSetupVM(
                     else -> null
                 } ?: return@collect
                 _state.update { if (it.step == ComputerSetupStep.READY) it.copy(probe = probe, updateCheck = null) else it }
-                afterProbe()
+                if (_state.value.step == ComputerSetupStep.READY) {
+                    try {
+                        afterProbe()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                    }
+                }
             }
         }
         // The computer's page shows what the last check found without connecting.
@@ -1003,7 +1010,12 @@ class ComputerSetupVM(
                 if (host.connectionRevision != previousRevision && probe.os in setOf("linux", "macos", "windows")) {
                     streamSetup.check(host.id, host.connectionRevision)
                 }
-                afterProbe()
+                try {
+                    afterProbe()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -1024,7 +1036,7 @@ class ComputerSetupVM(
 
     /** macOS: opens Sharing in System Settings on the Mac, where Screen Sharing is switched on. */
     fun openMacSharingSettings() = run(ComputerSetupTask.OPENING_SETTINGS) {
-        val workspaceId = requireNotNull(_state.value.workspaceId)
+        val workspaceId = ensureWorkspaceId()
         val result = workspaces.executeCommand(workspaceId, MAC_SHARING_SETTINGS_COMMAND, timeoutMillis = 15_000)
         check(result.exitCode == 0 && !result.timedOut) { result.stderr.ifBlank { "Could not open System Settings" } }
     }
@@ -1044,7 +1056,7 @@ class ComputerSetupVM(
      * the user answers them.
      */
     fun requestMacPermissions() = run(ComputerSetupTask.CHECKING) {
-        val workspaceId = requireNotNull(_state.value.workspaceId)
+        val workspaceId = ensureWorkspaceId()
         directCaptureProbeAttemptedFor = null
         screens.requestMacPermissions(workspaceId)
         val grants = runCatching { readMacPermissions(workspaceId, allowScreenshotProbe = false) }.getOrNull()
@@ -1174,7 +1186,7 @@ class ComputerSetupVM(
             val hostId = requireNotNull(state.hostId)
             _state.update { it.copy(away = AwayProgress(0)) }
             try {
-                relaySetup.enable(requireNotNull(state.workspaceId), hostId, endpoint) { stage ->
+                relaySetup.enable(ensureWorkspaceId(), hostId, endpoint) { stage ->
                     _state.update { it.copy(away = AwayProgress(stage)) }
                 }
             } catch (error: Throwable) {
@@ -1230,7 +1242,8 @@ class ComputerSetupVM(
         if (!state.usesScreen || !state.machineReady) return
         val host = workspaces.getHostById(state.hostId ?: return) ?: return
         if (state.isMac) {
-            if (state.macAccount == null) {
+            val workspaceId = ensureWorkspaceId()
+            if (_state.value.macAccount == null) {
                 val password = signInPassword ?: return
                 screens.updateConfig(host.id, enabled = true, endpoint = RemoteScreenEndpoint.Helper,
                     auth = RemoteScreenAuth.MACOS_ACCOUNT, username = host.username, password = password)
@@ -1239,7 +1252,6 @@ class ComputerSetupVM(
                 screens.setScreenEnabled(host.id, true)
             }
             if (_state.value.permissions?.complete != true) {
-                val workspaceId = requireNotNull(state.workspaceId)
                 val grants = runCatching { readMacPermissions(workspaceId, allowScreenshotProbe = true) }.getOrNull()
                 _state.update { if (it.workspaceId == workspaceId && it.permissions?.complete != true) it.copy(permissions = grants ?: it.permissions) else it }
             }
@@ -1254,7 +1266,7 @@ class ComputerSetupVM(
 
     /** The partner's read-only look: one desktop screenshot. Nothing on the computer changes. */
     fun checkPartner() = run(ComputerSetupTask.CHECKING) {
-        val workspaceId = requireNotNull(_state.value.workspaceId)
+        val workspaceId = ensureWorkspaceId()
         _state.update { it.copy(partnerChecked = false) }
         val png = try {
             registry.desktopScreenshot(workspaceId)
@@ -1491,6 +1503,7 @@ class ComputerSetupVM(
     private suspend fun probe(freshUpdateCheck: Boolean = false) {
         _state.update { it.copy(task = ComputerSetupTask.PREPARING) }
         val host = currentHost()
+        ensureWorkspaceId()
         val probe = screens.probeHost(host.id, host.connectionRevision)
         _state.update { it.copy(probe = probe, hostRevision = host.connectionRevision) }
         // Beside the checks, never holding them up; the status page is where updates are offered.
@@ -1529,6 +1542,22 @@ class ComputerSetupVM(
 
     private suspend fun currentHost(): RemoteHostEntity =
         requireNotNull(_state.value.hostId?.let { workspaces.getHostById(it) }) { "Computer not found" }
+
+    /**
+     * The workspace easy chat uses for this computer. The checks can be on screen before the sign-in
+     * path that normally sets it ran (a status page whose first connection failed, then a recheck), so
+     * it is looked up, or made, on demand instead of assumed.
+     */
+    private suspend fun ensureWorkspaceId(): String {
+        _state.value.workspaceId?.let { return it }
+        val hostId = requireNotNull(_state.value.hostId) { "Computer not found" }
+        val workspaceId = partnerComputers.ensureComputerWorkspace(hostId)
+        val macAccount = _state.value.macAccount ?: savedMacAccount(hostId)
+        _state.update {
+            if (it.hostId == hostId) it.copy(workspaceId = workspaceId, macAccount = it.macAccount ?: macAccount) else it
+        }
+        return workspaceId
+    }
 
     override fun onCleared() {
         // The outcome was on screen; the computer's page goes back to the last check.

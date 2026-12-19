@@ -613,6 +613,64 @@ class ComputerSetupVMTest {
     }
 
     @Test
+    fun `requestMacPermissions finds the workspace after a failed first connection and a recheck`() = runTest {
+        val f = Fixture()
+        val macProbe = f.probe.copy(
+            os = "macos", session = RemoteMachineProbe.Session(present = true, type = "quartz"),
+            vnc = RemoteMachineProbe.Vnc(server = "macos-screen-sharing", running = true),
+        )
+        coEvery { f.workspaces.testHost("host") } throws IllegalStateException("offline")
+        coEvery { f.screens.probeHost("host", any()) } returns macProbe
+        coEvery { f.screens.requestMacPermissions(f.workspaceId) } returns Unit
+        coEvery { f.registry.permissions(f.workspaceId, false) } returns
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(false, false, directCaptureReady = false)
+
+        val vm = vm(f, ComputerSetupArgs(hostId = "host", status = true))
+        runCurrent()
+        // The first connection failed before the workspace was resolved.
+        assertNull(vm.state.value.workspaceId)
+
+        coEvery { f.workspaces.testHost("host") } returns true
+        vm.reprobe()
+        runCurrent()
+        assertEquals(f.workspaceId, vm.state.value.workspaceId)
+        assertNotNull(vm.state.value.probe)
+        assertNull(vm.state.value.error)
+
+        vm.requestMacPermissions()
+        runCurrent()
+        assertNull(vm.state.value.error)
+        coVerify(exactly = 1) { f.screens.requestMacPermissions(f.workspaceId) }
+    }
+
+    @Test
+    fun `requestMacPermissions resolves the workspace when a finished helper update brought the probe first`() = runTest {
+        val f = Fixture()
+        val macProbe = f.probe.copy(
+            os = "macos", session = RemoteMachineProbe.Session(present = true, type = "quartz"),
+            vnc = RemoteMachineProbe.Vnc(server = "macos-screen-sharing", running = true),
+        )
+        coEvery { f.workspaces.testHost("host") } throws IllegalStateException("offline")
+        coEvery { f.screens.requestMacPermissions(f.workspaceId) } returns Unit
+        coEvery { f.registry.permissions(f.workspaceId, false) } returns
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(false, false, directCaptureReady = false)
+
+        val vm = vm(f, ComputerSetupArgs(hostId = "host", status = true))
+        runCurrent()
+        assertNull(vm.state.value.workspaceId)
+
+        f.updateStates.value = mapOf("host" to CuaUpdateState.Updated(macProbe))
+        runCurrent()
+        assertNotNull(vm.state.value.probe)
+
+        vm.requestMacPermissions()
+        runCurrent()
+        assertNull(vm.state.value.error)
+        assertEquals(f.workspaceId, vm.state.value.workspaceId)
+        coVerify(exactly = 1) { f.screens.requestMacPermissions(f.workspaceId) }
+    }
+
+    @Test
     fun `afterProbe probes screenshot once when base grants are on without verification file`() = runTest {
         val f = Fixture()
         val macProbe = f.probe.copy(

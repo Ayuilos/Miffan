@@ -637,12 +637,12 @@ class RemoteScreenRepository(
 
     private suspend fun <T> withStreamRemote(workspaceId: String, block: suspend (RemoteWorkspaceSession) -> T): T {
         val callerJob = currentCoroutineContext()[Job]
-        var value: Result<T>? = null
+        val value = java.util.concurrent.atomic.AtomicReference<Result<T>?>()
         workspaces.openLeasedRemote(workspaceId) { ssh ->
-            value = runCatching { runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) { block(ssh) } }
+            value.set(runCatching { runBlocking(callerJob ?: kotlin.coroutines.EmptyCoroutineContext) { block(ssh) } })
             Closeable {}
         }.close()
-        return requireNotNull(value).getOrThrow()
+        return requireNotNull(value.get()) { "Remote screen command produced no result" }.getOrThrow()
     }
 
     /**
@@ -1480,12 +1480,12 @@ class RemoteScreenRepository(
     }
 
     private suspend fun <T> withRemote(workspaceId: String, block: (RemoteWorkspaceSession) -> T): T {
-        var value: Result<T>? = null
+        val value = java.util.concurrent.atomic.AtomicReference<Result<T>?>()
         workspaces.openLeasedRemote(workspaceId) { ssh ->
-            value = runCatching { block(ssh) }
+            value.set(runCatching { block(ssh) })
             Closeable {}
         }.close()
-        return requireNotNull(value).getOrThrow()
+        return requireNotNull(value.get()) { "Remote screen command produced no result" }.getOrThrow()
     }
 
     private fun closeHost(hostId: String) {

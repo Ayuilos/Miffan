@@ -192,7 +192,7 @@ class WorkspaceRepository(
 
     private fun remoteIdentity(workspace: WorkspaceEntity, host: RemoteHostEntity) =
         RemoteConnectionIdentity(workspace.id, host.id, host.connectionRevision,
-            requireNotNull(workspace.sshRoot))
+            requireNotNull(workspace.sshRoot) { "Remote workspace has no root path" })
 
     private suspend fun openLeasedConnection(
         identity: RemoteConnectionIdentity,
@@ -356,7 +356,7 @@ class WorkspaceRepository(
      */
     private suspend fun openThroughRelay(hostId: String, relay: RemoteHostRelay, config: RemoteHostConfig, channel: RelayChannel,
         sameHostAs: RemoteWorkspaceSession? = null): RemoteWorkspaceSession {
-        val access = requireNotNull(relayAccess)
+        val access = requireNotNull(relayAccess) { "Relay access is unavailable" }
         val signer = withContext(Dispatchers.IO) { access.deviceKeys.signer() }
         val networkKey = access.network.current()
         val socket = AtomicReference<RelaySocket?>()
@@ -368,7 +368,7 @@ class WorkspaceRepository(
         return openGuarded {
             remoteTransport.open(config.copy(host = relay.hostId, port = 22), timeoutMillis = RELAY_SSH_TIMEOUT_MILLIS,
                 socketFactory = factory, keepAlive = false,
-                route = { RemoteRoute.Relay(relay.endpoint, relay.hostId, requireNotNull(socket.get())) },
+                route = { RemoteRoute.Relay(relay.endpoint, relay.hostId, requireNotNull(socket.get()) { "Relay socket was not opened" }) },
                 fewerRoundTrips = true, sameHostAs = sameHostAs)
         }.also { session -> (session.route as? RemoteRoute.Relay)?.let { access.record(hostId, it.socket.ready) } }
     }
@@ -743,7 +743,7 @@ class WorkspaceRepository(
         val workspace = dao.getById(id)?.takeIf { it.isRemote } ?: return null
         val host = hostDao.getById(workspace.remoteHostId ?: return null) ?: return null
         if (!shouldPreconnect(host, throughRelay)) return null
-        val config = host.config(requireNotNull(workspace.sshRoot))
+        val config = host.config(requireNotNull(workspace.sshRoot) { "Remote workspace has no root path" })
         return openLeasedConnection(remoteIdentity(workspace, host), config, explicit = false)
     }
 
@@ -753,7 +753,7 @@ class WorkspaceRepository(
         val host = hostDao.getById(requireNotNull(workspace.remoteHostId))
             ?: error(workspaceStrings.getString(R.string.workspace_remote_host_not_found))
         openLeasedConnection(remoteIdentity(workspace, host),
-            host.config(requireNotNull(workspace.sshRoot))).close()
+            host.config(requireNotNull(workspace.sshRoot) { "Remote workspace has no root path" })).close()
     }
 
     fun disconnectRemoteWorkspace(id: String) {
@@ -1636,7 +1636,7 @@ class WorkspaceRepository(
         block: suspend (RemoteWorkspaceSession, RemoteWorkspaceFiles) -> T,
     ): T {
         validateLoadedWorkspace(expectedTarget, workspace)
-        val hostId = requireNotNull(workspace.remoteHostId)
+        val hostId = requireNotNull(workspace.remoteHostId) { "Remote workspace has no host" }
         val host = hostDao.getById(hostId)
             ?: error(workspaceStrings.getString(R.string.workspace_error_host_missing, workspace.id))
         val revision = host.connectionRevision
@@ -1649,7 +1649,7 @@ class WorkspaceRepository(
             }
             validateWorkspaceToolTarget(expectedTarget, workspace.id)
             val config = try {
-                host.config(requireNotNull(workspace.sshRoot))
+                host.config(requireNotNull(workspace.sshRoot) { "Remote workspace has no root path" })
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -1770,7 +1770,7 @@ class WorkspaceRepository(
         require(columns in 1..1000 && rows in 1..1000) { workspaceStrings.getString(R.string.workspace_error_terminal_size) }
         val workspace = dao.getById(id) ?: error(workspaceStrings.getString(R.string.workspace_not_found))
         require(workspace.isRemote) { workspaceStrings.getString(R.string.workspace_remote_required) }
-        val hostId = requireNotNull(workspace.remoteHostId)
+        val hostId = requireNotNull(workspace.remoteHostId) { "Remote workspace has no host" }
         val host = hostDao.getById(hostId) ?: error(workspaceStrings.getString(R.string.workspace_remote_host_not_found))
         if (!workspace.isSpace && !host.supportsInteractiveTerminal) throw me.rerere.workspace.RemoteTerminalUnsupportedException()
         val revision = host.connectionRevision
@@ -1785,7 +1785,7 @@ class WorkspaceRepository(
         var classified = false
         try {
             val config = try {
-                host.config(requireNotNull(workspace.sshRoot))
+                host.config(requireNotNull(workspace.sshRoot) { "Remote workspace has no root path" })
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -1880,7 +1880,7 @@ class WorkspaceRepository(
         require(workspace.isRemote) { workspaceStrings.getString(R.string.workspace_remote_required) }
         // Host resources (its desktop streams, cua-driver) are not a Space's, and a Space's are not the host's.
         require(workspace.isSpace == space) { "Host resources are not available to a partner's own computer" }
-        val hostId = requireNotNull(workspace.remoteHostId)
+        val hostId = requireNotNull(workspace.remoteHostId) { "Remote workspace has no host" }
         val host = hostDao.getById(hostId) ?: error(workspaceStrings.getString(R.string.workspace_remote_host_not_found))
         val revision = host.connectionRevision
         remoteRuntime.begin(hostId, id, revision)
@@ -1890,7 +1890,7 @@ class WorkspaceRepository(
         var classified = false
         try {
             val config = try {
-                host.config(requireNotNull(workspace.sshRoot))
+                host.config(requireNotNull(workspace.sshRoot) { "Remote workspace has no root path" })
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
