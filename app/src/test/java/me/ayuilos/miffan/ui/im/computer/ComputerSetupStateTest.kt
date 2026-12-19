@@ -65,8 +65,31 @@ class ComputerSetupStateTest {
         assertFalse(ComputerSetupState(probe = mac).ready)
         assertFalse(ComputerSetupState(probe = mac, macAccount = "ekk").ready)
         assertFalse(ComputerSetupState(probe = mac, macAccount = "ekk", permissions = ComputerPermissions(true, false)).ready)
+        assertFalse(ComputerSetupState(probe = mac, macAccount = "ekk", permissions = ComputerPermissions(true, true, directCaptureReady = false)).ready)
         assertTrue(ComputerSetupState(probe = mac, macAccount = "ekk", permissions = ComputerPermissions(true, true)).ready)
         assertFalse(ComputerSetupState(probe = mac, permissions = ComputerPermissions(true, true)).ready)
+    }
+
+    @Test
+    fun parseComputerPermissionsHandlesDirectCaptureConsent() {
+        val json = kotlinx.serialization.json.Json
+        fun parse(text: String) = me.ayuilos.miffan.data.ai.computer.parseComputerPermissions(
+            json.parseToJsonElement(text) as kotlinx.serialization.json.JsonObject,
+        )
+
+        // Older driver without direct_capture_status.
+        assertTrue(parse("""{"accessibility":true,"screen_recording":true}""").complete)
+        // macOS 27 / cua-driver 0.77.0 before `permissions grant` (observed on pad).
+        val unverified = parse("""{"accessibility":true,"screen_recording":true,"direct_capture_status":"not_checked"}""")
+        assertTrue(unverified.baseGranted)
+        assertFalse(unverified.directCaptureReady)
+        assertFalse(unverified.complete)
+        // Verified earlier via `permissions grant` (observed on local Mac).
+        val verified = parse("""{"accessibility":true,"screen_recording":true,"direct_capture_status":"not_checked","direct_capture_verification":{"bundle_id":"com.trycua.driver"}}""")
+        assertTrue(verified.complete)
+        // Live probe returned ready without verification file.
+        val ready = parse("""{"accessibility":true,"screen_recording":true,"direct_capture_status":"ready"}""")
+        assertTrue(ready.complete)
     }
 
     @Test

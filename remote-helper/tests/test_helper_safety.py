@@ -295,6 +295,65 @@ with tempfile.TemporaryDirectory(prefix="cua-helper-") as tmp:
     assert cua(LANG="en_US.UTF-8") == "||en_US.UTF-8"
     print("PASS: cua-driver gets a UTF-8 character type from SSH's C locale")
 
+# `miffan cua` passes `--legacy-mcp` when `cua-driver manifest` advertises it (0.77+),
+# and falls back to plain `cua-driver mcp` when manifest omits it or fails.
+CUA_ARGS_MOCK = r'''#!/bin/sh
+case "$(basename "$0")" in
+    uname) [ "${1:-}" = -s ] && echo Darwin || echo arm64 ;;
+    cua-driver)
+        if [ "${1:-}" = manifest ]; then
+            [ -n "${FIXTURE_MANIFEST_FAIL:-}" ] && exit 1
+            [ -n "${FIXTURE_LEGACY_MCP:-}" ] && printf '%s\n' '{"subcommands":[{"name":"mcp","args":[{"name":"--legacy-mcp"}]}]}' || printf '%s\n' '{"subcommands":[{"name":"mcp","args":[]}]}'
+            exit 0
+        fi
+        printf '%s\n' "$*"
+        ;;
+esac
+'''
+with tempfile.TemporaryDirectory(prefix="cua-legacy-mcp-") as tmp:
+    root = Path(tmp)
+    mock = root / "mock"
+    mock.write_text(CUA_ARGS_MOCK)
+    mock.chmod(0o755)
+    for name in ["uname", "cua-driver"]:
+        (root / name).symlink_to(mock)
+    def cua_args(**extra):
+        env = dict(os.environ, HOME=str(root), PATH=str(root) + os.pathsep + os.environ["PATH"], **extra)
+        result = subprocess.run(["sh", str(HELPER), "cua"], text=True, capture_output=True, env=env, timeout=10)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+    assert cua_args(FIXTURE_LEGACY_MCP="1") == "mcp --legacy-mcp"
+    assert cua_args() == "mcp"
+    assert cua_args(FIXTURE_LEGACY_MCP="1", FIXTURE_MANIFEST_FAIL="1") == "mcp"
+    print("PASS: cua-driver receives --legacy-mcp only when manifest advertises it")
+
+# `miffan cua grant-permissions` launches `cua-driver permissions grant` detached on macOS.
+with tempfile.TemporaryDirectory(prefix="cua-grant-") as tmp:
+    root = Path(tmp)
+    marker = root / "grant-args"
+    mock = root / "mock"
+    mock.write_text(f'''#!/bin/sh
+case "$(basename "$0")" in
+    uname) [ "${{1:-}}" = -s ] && echo "${{FIXTURE_OS:-Darwin}}" || echo arm64 ;;
+    cua-driver) printf '%s\\n' "$*" > "{marker}" ;;
+esac
+''')
+    mock.chmod(0o755)
+    for name in ["uname", "cua-driver"]:
+        (root / name).symlink_to(mock)
+    env = dict(os.environ, HOME=str(root), PATH=str(root) + os.pathsep + os.environ["PATH"])
+    res = subprocess.run(["sh", str(HELPER), "cua", "grant-permissions"], text=True, capture_output=True, env=env, timeout=10)
+    assert res.returncode == 0, res.stderr
+    for _ in range(20):
+        if marker.exists():
+            break
+        import time; time.sleep(0.05)
+    assert marker.read_text().strip() == "permissions grant", marker.read_text()
+    res_linux = subprocess.run(["sh", str(HELPER), "cua", "grant-permissions"], text=True, capture_output=True,
+                               env=dict(env, FIXTURE_OS="Linux"), timeout=10)
+    assert res_linux.returncode == 2
+    print("PASS: cua grant-permissions runs permissions grant detached on macOS and refuses non-macOS")
+
 # `miffan mac-shortcut` triggers Mission Control / App Windows natively via LaunchServices (`open`)
 # when available (avoiding cua-driver's cursor overlay and macOS Launch Constraints), uses
 # cua-driver (with `cua-driver mcp` fallback) for Space switching or fallback, and reports a

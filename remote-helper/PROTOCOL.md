@@ -126,7 +126,8 @@ unpair 成功专用响应 `{removed:<非负数量>,restarted:<是否重新启动
 | `version` | 无 / 版本十进制文本加 LF | 0 | 无 | `RemoteMiffanHelper.ensureInstalled` → stdout.trim 与内置版本比较 |
 | `probe` | 无 / 机器 JSON | 一般 0；系统命令异常未定义 | 会话/版本/服务探测；VNC 状态可创建私有 runtime 目录 | `open`、`probeHost`、`probe` → `parseHelperProbe` 或相同内联 decoder |
 | `env` | 无 / `export KEY='value'` 文本，单引号转义 | 没有会话时最终管道状态未定义 | 仅读当前用户会话白名单变量 | 当前无 Kotlin 调用/解析 |
-| `cua` | MCP JSON-RPC stdio / 原样转发 | 无会话 1；无 driver 127；其余由 exec driver 决定 | 需要图形会话及 cua-driver；Linux Wayland 设置开关与 UTF-8 字符类型；执行 `cua-driver mcp` | `openCuaProcess` → `RemoteComputerRegistry.connection` 的 MCP transport/client |
+| `cua` | MCP JSON-RPC stdio / 原样转发 | 无会话 1；无 driver 127；其余由 exec driver 决定 | 需要图形会话及 cua-driver；Linux Wayland 设置开关与 UTF-8 字符类型；若 `cua-driver manifest` 声明 `--legacy-mcp`（0.77+ 默认返回精简 4 工具），则执行 `cua-driver mcp --legacy-mcp`，否则执行 `cua-driver mcp` | `openCuaProcess` → `RemoteComputerRegistry.connection` 的 MCP transport/client |
+| `cua grant-permissions` | 无 / 无（后台启动） | 非 macOS 2；无 driver 127；成功 0 | 仅 macOS：通过 `nohup` 在 MCP 工具路径之外后台启动 `cua-driver permissions grant`（0.77+ 拒绝在 MCP 内调用 `check_permissions(prompt=true)`），立即返回 | `RemoteScreenRepository.requestMacPermissions` → 退出码 |
 | `cua check-update` | 无 / cua-driver `check-update --json --no-cache` 的 JSON 压成一行（`current_version,latest_version,update_available,release_notes_url,error`…） | 总是 0；未安装 `{"error":"not_installed"}`，失败或无输出 `{"error":"check_failed"}`；只读，访问 GitHub | `checkCuaUpdate` → `RemoteCuaUpdateCheck` |
 | `cua install` | 无 / 安装器输出（stdout/stderr） | 安装/更新成功 0；失败为安装器退出码；下载过慢或连不上 1 并在 stderr 写 `Cua download failed; nothing was changed` | 先取电脑自己的代理（macOS `scutil --proxy` 的 HTTPS 代理，Linux 图形会话环境里的 `https_proxy`/`all_proxy`；已设置的环境变量优先）；20 秒内须下到 GitHub release 的 1 MiB，否则不运行安装器；已安装时 `update --apply`，失败或未安装时运行官方 install.sh；重启已启用的 systemd user `cua-driver.service` | `installCuaDriver`/`installCuaDriverOnHost` → 退出码及文本摘要 |
 | `vnc [status]` | 无 / VNC 状态 JSON | 正常 0；失败未定义 | 探测当前用户服务；runtime 目录可创建 | 无直接状态调用，probe 嵌套使用 |
@@ -281,7 +282,7 @@ Space 由 cua 跑在 Docker Desktop（WSL 2 后端）上，一律 `--runtime run
 | `cua install` | 无 / `{success,detail,version,previous,autostart_run_level[,failed_version,rolled_back]}` | 通用 0/1；官方安装器下载，隔离 per-user 安装官方 stable（不低于 0.34.0），拒绝已有 elevated/其他用户任务；注册/启动当前用户 Limited/Interactive `cua daemon` 任务后，确认 console 中普通权限 daemon 为新版本，桌面解锁时再经 bridge 做一次 MCP initialize + tools/list。安装前须在 20 秒内经系统代理下到 GitHub release 的 1 MiB，否则抛出 `Cua download failed; nothing was changed` 且不运行安装器；检查失败且原版本可用时重装原版本：success=false、rolled_back 表示原版本恢复可用 | `installCuaDriver`/`installCuaDriverOnHost` → 退出码、stdout 末行 JSON 及文本摘要 |
 | `cua check-update` | 无 / `{current_version,latest_version,update_available,release_notes_url,error}` | 通用 0/1；cua-driver `check-update --json --no-cache`，上限 30 秒；未安装 `{error:"not_installed"}`，失败 `{error:"check_failed"}`；只读 | `checkCuaUpdate` → `RemoteCuaUpdateCheck` |
 | `cua warm` | 无 / `{success,ready,detail}` | 通用 0/1；driver 不可用时 success=true/ready=false；否则确认 console 权限后可创建/启动版本化 bridge task 与私有目录 | `prepareWindowsTyping` → 忽略返回（best effort） |
-| `cua` | MCP stdio / MCP stdio | 成功流结束 0；bridge 失败固定 stderr + 1 | `openCuaProcess` → MCP client/transport；Ensure-CuaBridge 可创建 Limited 任务，命名管道与一次性认证票据，启动 MCP child |
+| `cua` | MCP stdio / MCP stdio | 成功流结束 0；bridge 失败固定 stderr + 1 | `openCuaProcess` → MCP client/transport；Ensure-CuaBridge 可创建 Limited 任务，命名管道与一次性认证票据，启动 MCP child；若 `cua-driver manifest` 声明 `--legacy-mcp`（0.77+），则附加 `--legacy-mcp` |
 | `cua bridge` | 无 stdin/正常 stdout；认证本地 pipe 内原始字节转发 | 成功 0；失败 1 | 当前无直接 Kotlin 调用；由内部 console bridge task 调用，需当前 console session/unlocked，120 秒 idle 后退出 |
 | `cua daemon` | 无 / cua-driver serve 的输出 | driver 子进程退出码；外层失败 1 | 当前无直接 Kotlin 调用；由安装的 Limited 非 session-0 autostart task 调用 |
 

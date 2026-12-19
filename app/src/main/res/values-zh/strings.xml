@@ -2707,7 +2707,9 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="im_computer_check_connecting">正在连接电脑…</string>
   <string name="im_computer_check_grants">在 Mac 上点「允许」</string>
   <string name="im_computer_check_grants_done">已允许操作 Mac</string>
+  <string name="im_computer_check_grants_direct_capture_help">macOS 还需要点一次「允许」，确认小助手可以直接截取屏幕。</string>
   <string name="im_computer_check_grants_help">Mac 会请你允许小助手控制电脑：「辅助功能」和「屏幕录制」。</string>
+  <string name="im_computer_direct_capture_consent_required">Mac 还需要确认一次「直接截取屏幕」。请返回上一步点「在 Mac 上请求」，或在 Mac 上运行 `cua-driver permissions grant` 后点「允许」。</string>
   <string name="im_computer_check_hd">高清模式（可选）</string>
   <string name="im_computer_check_hd_done">高清模式已开启</string>
   <string name="im_computer_check_hd_help">这台电脑装了 Sunshine，画面更流畅、延迟更低。</string>

@@ -654,6 +654,10 @@ Test 'desktop unregister retries transient provider failure on the exact root ta
 Test 'cua bridge compiles on Windows PowerShell 5.1 without daemon access' {
     Initialize-CuaBridge
     Assert-True ([bool]('MiffanCuaBridge' -as [type])) 'C# compiled against .NET Framework'
+    Assert-True ([MiffanCuaBridge]::SupportsLegacyMcp('{"subcommands":[{"name":"mcp","args":[{"name":"--legacy-mcp"}]}]}')) 'detects --legacy-mcp in manifest'
+    Assert-True (-not [MiffanCuaBridge]::SupportsLegacyMcp('{"subcommands":[{"name":"mcp","args":[]}]}')) 'omits --legacy-mcp when absent'
+    Assert-True (-not [MiffanCuaBridge]::SupportsLegacyMcp($null)) 'handles null manifest'
+    Assert-Equal ([MiffanCuaBridge]::McpArguments('C:\nonexistent\cua-driver-missing.exe')) 'mcp --socket \\.\pipe\cua-driver' 'falls back cleanly when manifest probe fails'
 }
 Test 'one-time bridge credentials: replay, expiry, wrong token and path traversal' {
     $directory=Join-Path ([IO.Path]::GetTempPath()) ('Miffan-cua-offline-'+[Guid]::NewGuid().ToString('N'))

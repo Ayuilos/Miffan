@@ -26,7 +26,7 @@
 #   miffan window probe|list|focus|resize|shots|serve|locate|authorize|install-extension|uninstall-extension|revoke
 #                           one window of a Linux desktop on the phone (niri, KDE, GNOME, X11), video and input
 
-MIFFAN_HELPER_VERSION=59
+MIFFAN_HELPER_VERSION=61
 MIFFAN_CUA_MIN_VERSION=0.34.0
 
 set -u
@@ -4219,6 +4219,29 @@ cua_version() {
     "$1" --version 2>/dev/null | head -n 1 | sed -n 's/.*cua-driver \([0-9][0-9.]*\).*/\1/p'
 }
 
+# cua-driver 0.77+ serves a packed 4-tool MCP surface by default; Miffan expects the legacy
+# flat tool names (check_permissions, get_desktop_state, click, ...). Detect --legacy-mcp from
+# `manifest` so older releases without the flag keep running plain `cua-driver mcp`.
+cua_supports_legacy_mcp() {
+    manifest=$("$1" manifest 2>/dev/null) || return 1
+    case "$manifest" in
+        *'"--legacy-mcp"'*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Starts `cua-driver permissions grant` outside the MCP tool path (0.77+ refuses prompt=true on
+# MCP). Detached because the interactive grant flow may wait up to 3 minutes for the user.
+cua_grant_permissions() {
+    [ "$(os)" = macos ] || { echo "cua grant-permissions is only for macOS" >&2; return 2; }
+    cua=$(cua_path) || { echo "cua-driver not found" >&2; return 127; }
+    if command -v nohup >/dev/null 2>&1; then
+        nohup "$cua" permissions grant </dev/null >/dev/null 2>&1 &
+    else
+        "$cua" permissions grant </dev/null >/dev/null 2>&1 &
+    fi
+}
+
 # cua-driver's own release check, fresh rather than from its on-disk cache, flattened to one line
 # (its JSON strings hold no raw newlines). Read-only: nothing is downloaded or installed.
 cua_check_update() {
@@ -7249,10 +7272,12 @@ case "${1:-}" in
     cua)
         if [ "${2:-}" = check-update ]; then cua_check_update; exit 0; fi
         if [ "${2:-}" = install ]; then cua_install; exit $?; fi
+        if [ "${2:-}" = grant-permissions ]; then cua_grant_permissions; exit $?; fi
         [ "$(os)" = macos ] || load_session_env || { echo "no graphical session" >&2; exit 1; }
         [ "$(session_type)" = wayland ] && export CUA_DRIVER_RS_ENABLE_WAYLAND=1
         [ "$(os)" = macos ] || utf8_ctype
         cua=$(cua_path) || { echo "cua-driver not found" >&2; exit 127; }
+        if cua_supports_legacy_mcp "$cua"; then exec "$cua" mcp --legacy-mcp; fi
         exec "$cua" mcp
         ;;
     vnc)

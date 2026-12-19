@@ -552,6 +552,84 @@ class ComputerSetupVMTest {
     }
 
     @Test
+    fun `quietRecheck picks up Mac permissions granted manually without re-probing the machine`() = runTest {
+        val f = Fixture()
+        val macProbe = f.probe.copy(
+            os = "macos", session = RemoteMachineProbe.Session(present = true, type = "quartz"),
+            vnc = RemoteMachineProbe.Vnc(server = "macos-screen-sharing", running = true),
+        )
+        coEvery { f.screens.probeHost("host", any()) } returns macProbe
+        coEvery { f.registry.permissions(f.workspaceId, false) } returnsMany listOf(
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(false, false),
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true),
+        )
+        val vm = vm(f)
+        vm.pickNearby(nearby(NearbySystem.MAC))
+        vm.signIn("ekk", "password")
+        runCurrent()
+        assertFalse(vm.state.value.ready)
+        assertEquals(me.ayuilos.miffan.data.ai.computer.ComputerPermissions(false, false), vm.state.value.permissions)
+
+        vm.quietRecheck()
+        runCurrent()
+        assertTrue(vm.state.value.ready)
+        assertEquals(me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true), vm.state.value.permissions)
+        coVerify(exactly = 1) { f.screens.probeHost("host", any()) }
+    }
+
+    @Test
+    fun `requestMacPermissions runs the trusted helper flow instead of MCP prompt=true`() = runTest {
+        val f = Fixture()
+        val macProbe = f.probe.copy(
+            os = "macos", session = RemoteMachineProbe.Session(present = true, type = "quartz"),
+            vnc = RemoteMachineProbe.Vnc(server = "macos-screen-sharing", running = true),
+        )
+        coEvery { f.screens.probeHost("host", any()) } returns macProbe
+        coEvery { f.screens.requestMacPermissions(f.workspaceId) } returns Unit
+        coEvery { f.registry.permissions(f.workspaceId, false) } returnsMany listOf(
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true, directCaptureReady = false),
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true, directCaptureReady = true),
+        )
+
+        val vm = vm(f)
+        vm.pickNearby(nearby(NearbySystem.MAC))
+        vm.signIn("ekk", "password")
+        runCurrent()
+        assertFalse(vm.state.value.ready)
+
+        vm.requestMacPermissions()
+        runCurrent()
+        assertTrue(vm.state.value.ready)
+        coVerify(exactly = 1) { f.screens.requestMacPermissions(f.workspaceId) }
+        coVerify(exactly = 0) { f.registry.permissions(f.workspaceId, true) }
+    }
+
+    @Test
+    fun `checkPartner marks direct capture unready when screenshot requires consent`() = runTest {
+        val f = Fixture()
+        val macProbe = f.probe.copy(
+            os = "macos", session = RemoteMachineProbe.Session(present = true, type = "quartz"),
+            vnc = RemoteMachineProbe.Vnc(server = "macos-screen-sharing", running = true),
+        )
+        coEvery { f.screens.probeHost("host", any()) } returns macProbe
+        coEvery { f.registry.permissions(f.workspaceId, false) } returns
+            me.ayuilos.miffan.data.ai.computer.ComputerPermissions(true, true, directCaptureReady = true)
+        coEvery { f.registry.desktopScreenshot(f.workspaceId) } throws
+            me.ayuilos.miffan.data.ai.computer.DirectCaptureConsentRequiredException("direct_capture_consent_required")
+
+        val vm = vm(f)
+        vm.pickNearby(nearby(NearbySystem.MAC))
+        vm.signIn("ekk", "password")
+        runCurrent()
+        assertTrue(vm.state.value.ready)
+
+        vm.checkPartner()
+        runCurrent()
+        assertTrue(vm.state.value.error is me.ayuilos.miffan.data.ai.computer.DirectCaptureConsentRequiredException)
+        assertEquals(false, vm.state.value.permissions?.directCaptureReady)
+    }
+
+    @Test
     fun `sharing binds the partners and finishes without a way back`() = runTest {
         val f = Fixture()
         val vm = vm(f, ComputerSetupArgs(hostId = "host"))

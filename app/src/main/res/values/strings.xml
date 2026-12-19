@@ -2721,7 +2721,9 @@
   <string name="im_computer_check_connecting" tools:ignore="MissingTranslation">Connecting…</string>
   <string name="im_computer_check_grants" tools:ignore="MissingTranslation">Tap “Allow” on the Mac</string>
   <string name="im_computer_check_grants_done" tools:ignore="MissingTranslation">Allowed to control the Mac</string>
+  <string name="im_computer_check_grants_direct_capture_help" tools:ignore="MissingTranslation">macOS also needs one more Allow click for direct screen capture.</string>
   <string name="im_computer_check_grants_help" tools:ignore="MissingTranslation">The Mac asks you to let the helper control it: Accessibility and Screen Recording.</string>
+  <string name="im_computer_direct_capture_consent_required" tools:ignore="MissingTranslation">The Mac still needs one-time confirmation for direct screen capture. Go back to the previous step and tap “Ask on the Mac”, or run `cua-driver permissions grant` on the Mac and click Allow.</string>
   <string name="im_computer_check_hd" tools:ignore="MissingTranslation">HD mode (optional)</string>
   <string name="im_computer_check_hd_done" tools:ignore="MissingTranslation">HD mode on</string>
   <string name="im_computer_check_hd_help" tools:ignore="MissingTranslation">Sunshine is on this computer: smoother picture, lower delay.</string>

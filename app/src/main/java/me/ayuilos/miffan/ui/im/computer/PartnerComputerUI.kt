@@ -39,7 +39,10 @@ internal fun rememberPartnerUsesPhone(assistantId: Uuid): State<Boolean> {
 }
 
 internal fun computerErrorMessage(resources: Resources, error: Throwable): String =
-    (error as? me.ayuilos.miffan.data.ai.computer.CuaSpaceException)?.let { spaceErrorMessage(resources, it) }
+    (error as? me.ayuilos.miffan.data.ai.computer.DirectCaptureConsentRequiredException)?.let {
+        resources.getString(R.string.im_computer_direct_capture_consent_required)
+    }
+        ?: (error as? me.ayuilos.miffan.data.ai.computer.CuaSpaceException)?.let { spaceErrorMessage(resources, it) }
         // The relay ended a screen that was open (idle, quota…): say so rather than "connection failed".
         ?: error.relaySessionClose()?.let { me.ayuilos.miffan.ui.pages.extensions.workspace.screen.relayScreenEnded(resources, it.reason) }
         ?: (error as? me.ayuilos.miffan.data.repository.relay.RelaySetupException)?.let {

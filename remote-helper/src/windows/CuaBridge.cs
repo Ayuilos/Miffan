@@ -108,6 +108,26 @@ public static class MiffanCuaBridge {
         byte[] data=new byte[65536]; int n;
         while((n=input.ReadAsync(data,0,data.Length).GetAwaiter().GetResult())>0) { output.WriteAsync(data,0,n).GetAwaiter().GetResult(); output.FlushAsync().GetAwaiter().GetResult(); Touch(); }
     }
+    public static bool SupportsLegacyMcp(string manifest) {
+        return manifest != null && manifest.Contains("\"--legacy-mcp\"");
+    }
+    public static string McpArguments(string exe) {
+        const string baseArgs = "mcp --socket \\\\.\\pipe\\cua-driver";
+        try {
+            var info = new ProcessStartInfo(exe, "manifest") {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Utf8, StandardErrorEncoding = Utf8
+            };
+            using (var probe = Process.Start(info)) {
+                var stdout = Task.Run(() => { try { return probe.StandardOutput.ReadToEnd(); } catch { return ""; } });
+                var stderr = Task.Run(() => { try { return probe.StandardError.ReadToEnd(); } catch { return ""; } });
+                if (!probe.WaitForExit(5000)) { try { probe.Kill(); } catch {} return baseArgs; }
+                if (probe.ExitCode != 0 || !stdout.Wait(1000)) return baseArgs;
+                stderr.Wait(1000);
+                return SupportsLegacyMcp(stdout.Result) ? baseArgs + " --legacy-mcp" : baseArgs;
+            }
+        } catch { return baseArgs; }
+    }
     static void Serve(NamedPipeServerStream pipe, string root, string exe, int session) {
         Process child=null;
         try {
@@ -115,7 +135,7 @@ public static class MiffanCuaBridge {
             if (!auth.Wait(5000)) return;
             string[] parts=auth.Result.Split(' ');
             if(parts.Length!=2 || !DesktopAvailable(session) || !Consume(root,parts[0],parts[1])) return;
-            var start=new ProcessStartInfo(exe,"mcp --socket \\\\.\\pipe\\cua-driver") {
+            var start=new ProcessStartInfo(exe,McpArguments(exe)) {
                 UseShellExecute=false, CreateNoWindow=true, RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true,
                 StandardOutputEncoding=Utf8, StandardErrorEncoding=Utf8
             };

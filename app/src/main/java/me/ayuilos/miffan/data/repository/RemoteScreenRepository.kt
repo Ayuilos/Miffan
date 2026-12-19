@@ -1421,6 +1421,19 @@ class RemoteScreenRepository(
     }
 
     /**
+     * macOS: launches `cua-driver permissions grant` outside the MCP tool path (0.77+ refuses
+     * `check_permissions(prompt=true)` over MCP). Detached on the Mac so this returns promptly
+     * while the user answers the system prompts.
+     */
+    suspend fun requestMacPermissions(workspaceId: String) = withRemote(workspaceId) { ssh ->
+        ensureHelper(ssh)
+        val result = ssh.execute("$HELPER cua grant-permissions", timeoutMillis = 15_000)
+        check(result.exitCode == 0 && !result.timedOut) {
+            result.stderr.ifBlank { "Could not start cua-driver permissions grant" }
+        }
+    }
+
+    /**
      * Installs cua-driver, or updates the installed one, through the helper. Runs the
      * vendor's installer on the remote machine, so call it only after the user confirmed.
      */

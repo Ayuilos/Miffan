@@ -956,7 +956,25 @@ class ComputerSetupVM(
         val start = _state.value
         if (start.busy || start.step != ComputerSetupStep.READY || start.ready || !start.usesScreen) return
         // Windows' screen is Sunshine, which its own setup flow checks; the probe would not see it change.
-        if (start.sessionReady && start.cuaReady && (start.isWindows || start.screenServiceReady)) return
+        val machineDone = start.sessionReady && start.cuaReady && (start.isWindows || start.screenServiceReady)
+        if (machineDone) {
+            if (!start.isMac || !start.macAccountReady || start.grantsReady) return
+            val workspaceId = start.workspaceId ?: return
+            viewModelScope.launch {
+                val grants = try {
+                    registry.permissions(workspaceId, prompt = false)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    return@launch
+                } ?: return@launch
+                _state.update {
+                    if (it.busy || it.step != ComputerSetupStep.READY || it.workspaceId != workspaceId || it.permissions?.complete == true) it
+                    else it.copy(permissions = grants)
+                }
+            }
+            return
+        }
         val hostId = start.hostId ?: return
         viewModelScope.launch {
             val host = workspaces.getHostById(hostId) ?: return@launch
@@ -1007,13 +1025,16 @@ class ComputerSetupVM(
     }
 
     /**
-     * macOS: raise the system permission dialogs on the Mac for missing grants, then keep reading
-     * the grants (read-only) while the user answers them.
+     * macOS: launch `cua-driver permissions grant` outside the MCP tool path (0.77+ refuses
+     * `check_permissions(prompt=true)` over MCP), then keep reading the grants (read-only) while
+     * the user answers them.
      */
     fun requestMacPermissions() = run(ComputerSetupTask.CHECKING) {
         val workspaceId = requireNotNull(_state.value.workspaceId)
-        _state.update { it.copy(permissions = registry.permissions(workspaceId, prompt = true)) }
-        if (_state.value.permissions?.complete == false) watchMacPermissions(workspaceId)
+        screens.requestMacPermissions(workspaceId)
+        val grants = runCatching { registry.permissions(workspaceId, prompt = false) }.getOrNull()
+        if (grants != null) _state.update { it.copy(permissions = grants) }
+        if (_state.value.permissions?.complete != true) watchMacPermissions(workspaceId)
     }
 
     private fun watchMacPermissions(workspaceId: String) {
@@ -1031,7 +1052,9 @@ class ComputerSetupVM(
                 } catch (_: Exception) {
                     return@repeat
                 } ?: return@launch
-                _state.update { if (it.workspaceId == workspaceId) it.copy(permissions = grants) else it }
+                _state.update {
+                    if (it.workspaceId == workspaceId && it.permissions?.complete != true) it.copy(permissions = grants) else it
+                }
                 if (grants.complete) return@launch
             }
         }
@@ -1162,7 +1185,12 @@ class ComputerSetupVM(
     fun checkPartner() = run(ComputerSetupTask.CHECKING) {
         val workspaceId = requireNotNull(_state.value.workspaceId)
         _state.update { it.copy(partnerChecked = false) }
-        val png = registry.desktopScreenshot(workspaceId) ?: error("cua-driver returned no screenshot")
+        val png = try {
+            registry.desktopScreenshot(workspaceId)
+        } catch (error: me.ayuilos.miffan.data.ai.computer.DirectCaptureConsentRequiredException) {
+            _state.update { it.copy(permissions = it.permissions?.copy(directCaptureReady = false)) }
+            throw error
+        } ?: error("cua-driver returned no screenshot")
         val bitmap = withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(png, 0, png.size) }
             ?: error("Unreadable screenshot")
         _state.update { it.copy(partnerView = bitmap, partnerChecked = true) }

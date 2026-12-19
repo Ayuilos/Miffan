@@ -153,7 +153,11 @@ internal fun ComputerReadyStep(vm: ComputerSetupVM, state: ComputerSetupState) {
                     state.macAccount != null && state.cuaReady -> CheckState.TODO
                     else -> CheckState.LATER
                 }, stringResource(if (grants?.complete == true) R.string.im_computer_check_grants_done else R.string.im_computer_check_grants),
-                    if (grants?.complete == true) null else stringResource(R.string.im_computer_check_grants_help),
+                    when {
+                        grants?.complete == true -> null
+                        grants?.baseGranted == true && !grants.directCaptureReady -> stringResource(R.string.im_computer_check_grants_direct_capture_help)
+                        else -> stringResource(R.string.im_computer_check_grants_help)
+                    },
                     divider = optionalRows(state, stream)) {
                     if (grants?.complete != true) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Button(enabled = !state.busy, onClick = vm::requestMacPermissions) { Text(stringResource(R.string.im_computer_request_on_mac)) }

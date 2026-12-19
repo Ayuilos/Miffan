@@ -50,8 +50,27 @@ private const val START_SESSION = "start_session"
 private val OBSERVING_PREFIXES = listOf("get_", "list_", "check_", "verify_", "health_", "history_", "parse_", "zoom")
 
 /** macOS privacy grants cua-driver needs to read and operate the desktop. */
-data class ComputerPermissions(val accessibility: Boolean, val screenRecording: Boolean) {
-    val complete: Boolean get() = accessibility && screenRecording
+data class ComputerPermissions(
+    val accessibility: Boolean,
+    val screenRecording: Boolean,
+    /** True once macOS direct ScreenCaptureKit capture is verified, or when the driver omits it. */
+    val directCaptureReady: Boolean = true,
+) {
+    val baseGranted: Boolean get() = accessibility && screenRecording
+    val complete: Boolean get() = baseGranted && directCaptureReady
+}
+
+/** Raised by cua-driver when macOS has not yet granted one-time direct screen capture consent. */
+class DirectCaptureConsentRequiredException(message: String) : IllegalStateException(message)
+
+internal fun parseComputerPermissions(report: JsonObject): ComputerPermissions {
+    val directStatus = report["direct_capture_status"]?.jsonPrimitive?.contentOrNull
+    val directVerified = report["direct_capture_verification"] is JsonObject
+    return ComputerPermissions(
+        accessibility = report["accessibility"]?.jsonPrimitive?.booleanOrNull == true,
+        screenRecording = report["screen_recording"]?.jsonPrimitive?.booleanOrNull == true,
+        directCaptureReady = directStatus == null || directStatus == "ready" || directVerified,
+    )
 }
 
 /**
@@ -192,13 +211,11 @@ class RemoteComputerRegistry(
             put("prompt", prompt)
             if (prompt) put("probe_direct_capture", false)
         })
+        check(result.isError != true) { result.errorText() }
         val report = result.structuredContent ?: result.content.filterIsInstance<TextContent>()
             .firstNotNullOfOrNull { runCatching { Json.parseToJsonElement(it.text).jsonObject }.getOrNull() }
             ?: error("cua-driver returned no permission report")
-        return ComputerPermissions(
-            accessibility = report["accessibility"]?.jsonPrimitive?.booleanOrNull == true,
-            screenRecording = report["screen_recording"]?.jsonPrimitive?.booleanOrNull == true,
-        )
+        return parseComputerPermissions(report)
     }
 
     /**
@@ -207,7 +224,11 @@ class RemoteComputerRegistry(
      */
     suspend fun desktopScreenshot(workspaceId: String): ByteArray? {
         val result = call(workspaceId, "get_desktop_state", buildJsonObject { put("max_image_dimension", 1280) })
-        check(result.isError != true) { result.errorText() }
+        if (result.isError == true) {
+            val text = result.errorText()
+            if ("direct_capture_consent_required" in text) throw DirectCaptureConsentRequiredException(text)
+            error(text)
+        }
         return result.content.filterIsInstance<ImageContent>().lastOrNull()
             ?.let { Base64.decode(it.data, Base64.DEFAULT) }
     }
